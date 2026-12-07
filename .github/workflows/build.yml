@@ -53,10 +53,11 @@ jobs:
           test -d webclients
           for bin in TrollVNC trollvncmanager trollvncserver; do
             file "$bin"
-            lipo -verify_arch arm64 "$bin"
+            lipo "$bin" -verify_arch arm64
             xcrun vtool -show-build "$bin"
             otool -L "$bin"
-            ldid -e "$bin" | plutil -lint -
+            ldid -e "$bin" > "$RUNNER_TEMP/$bin.plist"
+            plutil -lint "$RUNNER_TEMP/$bin.plist"
           done
       - uses: actions/upload-artifact@v4
         with:
