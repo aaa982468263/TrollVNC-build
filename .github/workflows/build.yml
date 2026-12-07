@@ -1,0 +1,67 @@
+name: Build TrollVNC TIPA
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: owngoal-dev/TrollVNC
+          ref: 17c37b2ff1797b158604d16111a682e84390503d
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: roothide/theos
+          ref: 958fea4f779943505b15b93c88bb4db8d97b346d
+          path: theos-roothide
+          submodules: recursive
+          persist-credentials: false
+      - name: Prepare build tools
+        run: |
+          xcodebuild -version
+          git rev-parse HEAD
+          git -C theos-roothide rev-parse HEAD
+          brew install xcbeautify ldid-procursus p7zip make
+      - name: Install SDKs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          export THEOS="$GITHUB_WORKSPACE/theos-roothide"
+          cd "$THEOS"
+          ./bin/install-sdk iPhoneOS16.5
+          ./bin/install-sdk iPhoneOS14.5
+      - name: Build standalone package
+        run: |
+          source devkit/bootstrap.sh
+          FINALPACKAGE=1 gmake clean package
+      - name: Inspect package
+        run: |
+          shasum -a 256 packages/*.tipa
+          unzip -q packages/*.tipa -d "$RUNNER_TEMP/inspect"
+          cd "$RUNNER_TEMP/inspect/Payload/TrollVNC.app"
+          test -d TrollVNCPrefs.bundle
+          test -d webclients
+          for bin in TrollVNC trollvncmanager trollvncserver; do
+            file "$bin"
+            lipo -verify_arch arm64 "$bin"
+            xcrun vtool -show-build "$bin"
+            otool -L "$bin"
+            ldid -e "$bin" | plutil -lint -
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TrollVNC-standalone
+          path: packages/*.tipa
+          if-no-files-found: error
+          retention-days: 3
+
