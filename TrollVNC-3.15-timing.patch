@@ -1,0 +1,345 @@
+diff --git a/devkit/prepare-timing.py b/devkit/prepare-timing.py
+new file mode 100644
+--- /dev/null
++++ b/devkit/prepare-timing.py
+@@ -0,0 +1,33 @@
++#!/usr/bin/env python3
++"""Create only the test link input, never write the original archive."""
++import hashlib
++from pathlib import Path
++
++SHA = "235736cd93dc8e7695c4da557ade91c85182b559bf0615923d02ead27f132647"
++
++# Undefined references in main.o, rfbserver.o and tight.o in this exact archive.
++# Equal length names keep all object offsets and the archive definition index intact.
++CALLS = (
++    (112751, b"_rfbScaledScreenUpdate", b"_p15ScaledScreenUpdate"),
++    (181822, b"_rfbWriteExact", b"_p15WriteExact"),
++    (265220, b"_tjCompress", b"_p5Compress"),
++)
++
++
++def test_library(source):
++    if hashlib.sha256(source).hexdigest() != SHA:
++        raise ValueError("Unexpected device libvncserver.a. Do not use this patch.")
++    result = bytearray(source)
++    for pos, old, new in CALLS:
++        if (len(old) != len(new) or new + b"\0" in source or
++                source[pos - 1:pos + len(old) + 1] != b"\0" + old + b"\0"):
++            raise ValueError("Unexpected object symbol layout")
++        result[pos:pos + len(old)] = new
++    return bytes(result)
++
++
++if __name__ == "__main__":
++    lib = Path(__file__).resolve().parents[1] / "lib"
++    data = test_library((lib / "libvncserver.a").read_bytes())
++    with (lib / "libvnc315.a").open("xb") as out:
++        out.write(data)
+diff --git a/src/TV315Timing.h b/src/TV315Timing.h
+new file mode 100644
+--- /dev/null
++++ b/src/TV315Timing.h
+@@ -0,0 +1,189 @@
++// GPL-2.0-only. Diagnostic build for a single local test viewer.
++#pragma once
++#include <atomic>
++#include <chrono>
++#include <cstring>
++#include <mutex>
++#include <string>
++#include <jpeg/turbojpeg.h>
++#include <rfb/rfb.h>
++
++namespace tv315 {
++using Us = unsigned long long;
++static Us now() {
++    using namespace std::chrono;
++    return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
++}
++
++enum Stage { Request, RequestWait, Capture, Unchanged, Rotate, Resize, Lock, Mark,
++             ClientScale, Jpeg, Write, Update, Drop, StageCount };
++static constexpr const char *names[] = {
++    "request", "requestWait", "capture", "unchanged", "rotate", "resize", "lock",
++    "mark", "clientScale", "jpeg", "write", "update", "drop"
++};
++static_assert(sizeof(names) / sizeof(*names) == StageCount, "timing stage mismatch");
++
++struct Sample {
++    Us count, total, peak, bytes, errors;
++};
++struct Bucket {
++    Sample samples[StageCount];
++    int thermalPlusOne;
++};
++constexpr unsigned seconds = 600;
++constexpr Us limit = seconds * 1000000ULL;
++static Bucket buckets[seconds];
++static std::mutex guard;
++static std::atomic<bool> active{false};
++static rfbClientPtr owner = nullptr;
++static int clients = 0;
++static Us epoch = 0, elapsed = 0, pending = 0;
++static thread_local Us updateStart = 0;
++
++static void clear() {
++    active.store(false);
++    owner = nullptr;
++    epoch = elapsed = pending = 0;
++    std::memset(buckets, 0, sizeof(buckets));
++}
++static void population(int delta) {
++    std::lock_guard<std::mutex> lk(guard);
++    clients += delta;
++    clear(); // Never mix two viewers or carry counters across connections.
++}
++static void interval(Stage stage, Us begin, Us end, Us bytes = 0, bool failed = false) {
++    if (!active.load()) return;
++    std::lock_guard<std::mutex> lk(guard);
++    if (!active.load() || begin < epoch || begin > end) return;
++    if (end - epoch >= limit) {
++        elapsed = limit;
++        active.store(false);
++        return;
++    }
++    auto &bucket = buckets[(end - epoch) / 1000000];
++    if (stage == Request) {
++        if (pending) pending = 1; // Several requests may be coalesced.
++        else pending = begin;
++    }
++    auto &sample = bucket.samples[stage];
++    const Us duration = stage == Request || stage == Drop ? 0 : end - begin;
++    ++sample.count;
++    sample.total += duration;
++    if (sample.peak < duration) sample.peak = duration;
++    sample.bytes += bytes;
++    sample.errors += failed;
++    if (!bucket.thermalPlusOne && (stage == Capture || stage == Unchanged))
++        bucket.thermalPlusOne = 1 + (int)[[NSProcessInfo processInfo] thermalState];
++}
++static void record(Stage stage, Us begin, Us bytes = 0, bool failed = false) {
++    if (active.load()) interval(stage, begin, now(), bytes, failed);
++}
++static void request(rfbClientPtr, rfbFramebufferUpdateRequestMsg *) {
++    if (active.load()) record(Request, now());
++}
++static void starting() {
++    updateStart = now();
++    if (!active.load()) return;
++    std::lock_guard<std::mutex> lk(guard);
++    if (!active.load() || updateStart < epoch || updateStart - epoch >= limit) return;
++    if (pending > 1 && pending <= updateStart) {
++        auto &s = buckets[(updateStart - epoch) / 1000000].samples[RequestWait];
++        const Us dt = updateStart - pending;
++        ++s.count;
++        s.total += dt;
++        if (dt > s.peak) s.peak = dt;
++    }
++    pending = 0;
++}
++static void finished(int result) {
++    if (updateStart) record(Update, updateStart, 0, !result);
++    updateStart = 0;
++}
++
++// Commands are fixed length, not NUL terminated. No disk, clipboard, screen
++// data or identifiers. Retrieve 000..599 after stop on the same connection.
++static std::string query(rfbClientPtr cl, const char *cmd, int length) {
++    if (!cmd || length < 9 || length > 11 || std::memcmp(cmd, "TV315:", 6)) return {};
++    unsigned index = 0;
++    Bucket b{};
++    Us span = 0;
++    {
++        std::lock_guard<std::mutex> lk(guard);
++        if (clients != 1) return {};
++        if (length == 11 && !std::memcmp(cmd + 6, "start", 5)) {
++            if (owner) return {};
++            clear();
++            owner = cl;
++            epoch = now();
++            active.store(true);
++            return "TV315:started";
++        }
++        if (owner != cl) return {};
++        if (length == 10 && !std::memcmp(cmd + 6, "stop", 4)) {
++            if (active.exchange(false)) {
++                elapsed = now() - epoch;
++                if (elapsed > limit) elapsed = limit;
++            }
++            return "TV315:stopped:" + std::to_string(elapsed);
++        }
++        if (active.load() || length != 9) return {};
++        for (int i = 6; i < 9; ++i) {
++            if (cmd[i] < '0' || cmd[i] > '9') return {};
++            index = index * 10 + cmd[i] - '0';
++        }
++        if (index >= seconds || index * 1000000ULL >= elapsed) return {};
++        b = buckets[index];
++        span = elapsed - index * 1000000ULL;
++        if (span > 1000000) span = 1000000;
++    }
++    std::string out = "TV315:" + std::to_string(index) + ":" + std::to_string(span)
++        + ":" + std::to_string(b.thermalPlusOne - 1);
++    for (int i = 0; i < StageCount; ++i) {
++        const auto &s = b.samples[i];
++        out += ";";
++        out += names[i];
++        for (Us v : {s.count, s.total, s.peak, s.bytes, s.errors}) {
++            out += ",";
++            out += std::to_string(v);
++        }
++    }
++    return out;
++}
++static void command(rfbClientPtr cl, int length, char *cmd) {
++    auto out = query(cl, cmd, length);
++    if (out.empty() || out.size() > rfbTextMaxSize) return;
++    // Serialize with the original update thread. No stats lock held here.
++    pthread_mutex_lock(&cl->sendMutex);
++    if (cl->ublen == 0) rfbSendTextChatMessage(cl, (uint32_t)out.size(), out.data());
++    pthread_mutex_unlock(&cl->sendMutex);
++}
++} // namespace tv315
++
++extern "C" unsigned long long tv315BeginCapture() {
++    return tv315::active.load() ? tv315::now() : 0;
++}
++extern "C" void tv315EndCapture(unsigned long long t, bool changed) {
++    if (t) tv315::record(changed ? tv315::Capture : tv315::Unchanged, t);
++}
++
++extern "C" void rfbScaledScreenUpdate(rfbScreenInfoPtr, int, int, int, int);
++extern "C" void p15ScaledScreenUpdate(rfbScreenInfoPtr s, int x1, int y1, int x2, int y2) {
++    const auto t = tv315::now();
++    rfbScaledScreenUpdate(s, x1, y1, x2, y2);
++    tv315::record(tv315::ClientScale, t);
++}
++extern "C" int p5Compress(tjhandle h, unsigned char *src, int w, int pitch, int height,
++                          int pixel, unsigned char *dst, unsigned long *size,
++                          int sub, int quality, int flags) {
++    const auto t = tv315::now();
++    const int rc = tjCompress(h, src, w, pitch, height, pixel, dst, size, sub, quality, flags);
++    tv315::record(tv315::Jpeg, t, rc == 0 && size ? *size : 0, rc != 0);
++    return rc;
++}
++extern "C" int p15WriteExact(rfbClientPtr cl, const char *buf, int len) {
++    if (!tv315::updateStart) return rfbWriteExact(cl, buf, len);
++    const auto t = tv315::now();
++    const int rc = rfbWriteExact(cl, buf, len);
++    tv315::record(tv315::Write, t, rc > 0 && len > 0 ? (unsigned)len : 0, rc <= 0);
++    return rc;
++}
+diff --git a/Makefile b/Makefile
+--- a/Makefile
++++ b/Makefile
+@@ -69,5 +69,5 @@
+ trollvncserver_LIBRARIES += sasl2
+ trollvncserver_LIBRARIES += ssl
+-trollvncserver_LIBRARIES += vncserver
++trollvncserver_LIBRARIES += vnc315
+ trollvncserver_LIBRARIES += z
+ endif
+diff --git a/src/ScreenCapturer.mm b/src/ScreenCapturer.mm
+--- a/src/ScreenCapturer.mm
++++ b/src/ScreenCapturer.mm
+@@ -31,4 +31,7 @@
+ #import "Logging.h"
+ #import "ScreenCapturer.h"
++
++extern "C" unsigned long long tv315BeginCapture();
++extern "C" void tv315EndCapture(unsigned long long start, bool changed);
+ #import "UIScreen+Private.h"
+
+@@ -394,5 +397,7 @@
+
+     // Update the screen contents into our IOSurface
++    const auto captureStart = tv315BeginCapture();
+     BOOL displayChanged = [self updateDisplay:link];
++    tv315EndCapture(captureStart, displayChanged);
+     if (!displayChanged) {
+         return; // No change, nothing to do
+diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
+--- a/src/trollvncserver.mm
++++ b/src/trollvncserver.mm
+@@ -42,4 +42,5 @@
+ #import <unistd.h>
+ #import <vector>
++#import "TV315Timing.h"
+
+ #import "BulletinManager.h"
+@@ -1976,4 +1977,5 @@
+     (void)cl;
+     gInflight.fetch_add(1, std::memory_order_relaxed);
++    tv315::starting();
+ }
+
+@@ -1981,4 +1983,5 @@
+     (void)cl;
+     (void)result;
++    tv315::finished(result);
+     gInflight.fetch_sub(1, std::memory_order_relaxed);
+ }
+@@ -2267,4 +2270,5 @@
+     if (gMaxInflightUpdates > 0 && gInflight.load(std::memory_order_relaxed) >= gMaxInflightUpdates) {
+         // When busy dropping, skip all hashing/dirty work.
++        tv315::record(tv315::Drop, tv315::now());
+         TVLogVerbose(@"drop frame due to inflight=%d >= limit=%d", gInflight.load(std::memory_order_relaxed),
+                      gMaxInflightUpdates);
+@@ -2340,4 +2344,5 @@
+
+     if (needsRotate) {
++        const auto rotationStart = tv315::now();
+
+ #if DEBUG
+@@ -2387,4 +2392,5 @@
+
+         stage = rotBuf;
++        tv315::record(tv315::Rotate, rotationStart);
+
+ #if DEBUG
+@@ -2396,4 +2402,5 @@
+     }
+
++    const auto resizeStart = tv315::now();
+     // Scale stage to back buffer (tightly packed)
+     vImage_Buffer dstBuf = {.data = gBackBuffer,
+@@ -2469,4 +2476,5 @@
+         }
+     }
++    tv315::record(tv315::Resize, resizeStart);
+
+ #if DEBUG
+@@ -2587,8 +2595,13 @@
+         } else {
+             // Blocking swap to avoid tearing
++            const auto waitStart = tv315::now();
+             lockAllClientsBlocking();
++            const auto acquired = tv315::now();
+             swapBuffers();
+             rfbMarkRectAsModified(gScreen, 0, 0, gWidth, gHeight);
+             unlockAllClientsBlocking();
++            const auto released = tv315::now();
++            tv315::interval(tv315::Lock, waitStart, acquired);
++            tv315::interval(tv315::Mark, acquired, released);
+
+ #if DEBUG
+@@ -4028,4 +4041,5 @@
+
+ static void clientGoneHook(rfbClientPtr cl) {
++    tv315::population(-1);
+     // Free per-client state
+     TVClientState *st = tvGetClientState(cl);
+@@ -4103,4 +4117,6 @@
+ static enum rfbNewClientAction newClientHook(rfbClientPtr cl) {
+     cl->clientGoneHook = clientGoneHook;
++    tv315::population(1);
++    cl->clientFramebufferUpdateRequestHook = tv315::request;
+     if (!cl->viewOnly && gViewOnly)
+         cl->viewOnly = TRUE;
+@@ -4596,4 +4612,5 @@
+     gScreen->displayHook = displayHook;
+     gScreen->displayFinishedHook = displayFinishedHook;
++    gScreen->setTextChat = tv315::command;
+     gScreen->setDesktopSizeHook = setDesktopSizeHook;
+ }

@@ -1,8 +1,7 @@
-name: Build TrollVNC TIPA
+name: Build TrollVNC timing 3.15
 on:
   push:
-    branches: [main]
-  workflow_dispatch:
+    branches: [codex/timing-315]
 permissions:
   contents: read
 jobs:
@@ -26,6 +25,18 @@ jobs:
           path: theos-roothide
           submodules: recursive
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: timing-input
+          persist-credentials: false
+      - name: Apply single-client timing instrumentation
+        run: |
+          test "$(git rev-parse HEAD)" = 17c37b2ff1797b158604d16111a682e84390503d
+          echo "d985cf54f6d501bdcf5fd8facba5d665d409e12507da31714d65baa2f29cdf10  timing-input/TrollVNC-3.15-timing.patch" | shasum -a 256 -c -
+          git apply --check timing-input/TrollVNC-3.15-timing.patch
+          git apply timing-input/TrollVNC-3.15-timing.patch
+          python3 devkit/prepare-timing.py
+          echo "4f106a379b3485ec4c1317c009b56264e2c023d29529447380f8b9554c314e7a  lib/libvnc315.a" | shasum -a 256 -c -
       - name: Prepare build tools
         run: |
           xcodebuild -version
@@ -46,11 +57,14 @@ jobs:
           FINALPACKAGE=1 gmake clean package
       - name: Inspect package
         run: |
-          shasum -a 256 packages/*.tipa
+          cp packages/*.tipa TrollVNC-3.15-timing.tipa
+          shasum -a 256 TrollVNC-3.15-timing.tipa
           unzip -q packages/*.tipa -d "$RUNNER_TEMP/inspect"
           cd "$RUNNER_TEMP/inspect/Payload/TrollVNC.app"
           test -d TrollVNCPrefs.bundle
           test -d webclients
+          LC_ALL=C grep -aqF 'TV315:started' trollvncserver
+          LC_ALL=C grep -aqF 'TV315:stopped:' trollvncserver
           for bin in TrollVNC trollvncmanager trollvncserver; do
             file "$bin"
             lipo "$bin" -verify_arch arm64
@@ -61,8 +75,7 @@ jobs:
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: TrollVNC-standalone
-          path: packages/*.tipa
+          name: TrollVNC-3.15-timing
+          path: TrollVNC-3.15-timing.tipa
           if-no-files-found: error
           retention-days: 3
-
