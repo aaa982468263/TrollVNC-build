@@ -1,4 +1,4 @@
-name: Build TrollVNC 3.15 screen sharing socket trial
+name: Build TrollVNC 3.15 exact area scaling trial
 on:
   push:
     branches: [codex/timing-315]
@@ -49,11 +49,18 @@ jobs:
           echo "a71296df02330153c4ab0af28f29f63e49b89c54f9f7645571c490ba39ae21cc  timing-input/TrollVNC-3.15-avc.patch" | shasum -a 256 -c -
           git apply --check timing-input/TrollVNC-3.15-avc.patch
           git apply timing-input/TrollVNC-3.15-avc.patch
-          echo "0c2c07140e7076cce80eca7323f23f7827f6a9d56307fd01d12a3c618afc94ab  timing-input/TrollVNC-3.15-rv.patch" | shasum -a 256 -c -
-          git apply --check timing-input/TrollVNC-3.15-rv.patch
-          git apply timing-input/TrollVNC-3.15-rv.patch
-          xcrun --sdk macosx clang++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined devkit/test-rv.cpp -o "$RUNNER_TEMP/test-rv"
-          "$RUNNER_TEMP/test-rv"
+          sed 's/namespace tv315/namespace ref315/g' src/TV315Demand.h > "$RUNNER_TEMP/area-reference.h"
+          echo "91654e9c7534448ab419880b13a1c3926ecb4efdeacff998311d1f58dcba30be  timing-input/TrollVNC-3.15-scale.patch" | shasum -a 256 -c -
+          git apply --check timing-input/TrollVNC-3.15-scale.patch
+          git apply timing-input/TrollVNC-3.15-scale.patch
+          xcrun --sdk macosx clang++ -std=c++20 -Wall -Wextra -Werror -I"$RUNNER_TEMP" -fsanitize=address,undefined devkit/test-area.cpp -framework Accelerate -o "$RUNNER_TEMP/test-area"
+          "$RUNNER_TEMP/test-area"
+          uname -m
+          for mode in -Os -O3; do
+            echo "area optimization $mode"
+            xcrun --sdk macosx clang++ -std=c++20 "$mode" -I"$RUNNER_TEMP" devkit/test-area.cpp -framework Accelerate -o "$RUNNER_TEMP/bench-area"
+            "$RUNNER_TEMP/bench-area" bench
+          done
           python3 devkit/prepare-timing.py
           echo "7b53972121260e3e1542fc6f74454c129f47a5621d51888295cca1e14572c7a5  lib/libvnc315.a" | shasum -a 256 -c -
           if grep -E 'coolSince|updateThermal|NSProcessInfoThermalState(Serious|Critical)' src/TV315Demand.h src/TV315Timing.h src/trollvncserver.mm; then exit 1; fi
@@ -83,15 +90,14 @@ jobs:
           FINALPACKAGE=1 gmake clean package
       - name: Inspect package
         run: |
-          cp packages/*.tipa TrollVNC-3.15-rv1.tipa
-          shasum -a 256 TrollVNC-3.15-rv1.tipa
+          cp packages/*.tipa TrollVNC-3.15-scale1.tipa
+          shasum -a 256 TrollVNC-3.15-scale1.tipa
           unzip -q packages/*.tipa -d "$RUNNER_TEMP/inspect"
           cd "$RUNNER_TEMP/inspect/Payload/TrollVNC.app"
           test -d TrollVNCPrefs.bundle
           test -d webclients
           LC_ALL=C grep -aqF 'TV315:started:avc3' trollvncserver
-          LC_ALL=C grep -aqF 'TV315:tc1' trollvncserver
-          LC_ALL=C grep -aqF 'TV315:tc0' trollvncserver
+          if LC_ALL=C grep -aqF 'TV315:tc1' trollvncserver; then exit 1; fi
           otool -L trollvncserver | grep VideoToolbox
           LC_ALL=C grep -aqF 'TV315:stopped:' trollvncserver
           for bin in TrollVNC trollvncmanager trollvncserver; do
@@ -104,7 +110,7 @@ jobs:
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: TrollVNC-3.15-rv1
-          path: TrollVNC-3.15-rv1.tipa
+          name: TrollVNC-3.15-scale1
+          path: TrollVNC-3.15-scale1.tipa
           if-no-files-found: error
           retention-days: 3
