@@ -235,6 +235,19 @@ diff --git a/src/TV315Timing.h b/src/TV315Timing.h
 diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
 --- a/src/trollvncserver.mm
 +++ b/src/trollvncserver.mm
+@@ -78,8 +78,8 @@
+ static double gScale = 1.0; // 0 < scale <= 1.0, 1.0 = no scaling
+-// Preferred frame rate range (0 = unspecified)
+-static int gFpsMin = 0;
+-static int gFpsPref = 0;
+-static int gFpsMax = 0;
++// Blank preference uses the same display-link rate as entering 12.
++static int gFpsMin = 12;
++static int gFpsPref = 12;
++static int gFpsMax = 12;
+ static double gDeferWindowSec = 0.015;      // Coalescing window; 0 disables deferral
+ static int gMaxInflightUpdates = 2;         // Max concurrent client encodes; drop frames if >= this
+ static int gTileSize = 32;                  // Tile size for dirty detection (pixels)
 @@ -1971,6 +1971,10 @@
  #pragma mark - Display Hooks
 
