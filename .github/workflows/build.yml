@@ -59,7 +59,7 @@ jobs:
           xcrun --sdk macosx clang++ -std=c++20 -fobjc-arc -Wall -Wextra -Werror -fsanitize=address,undefined devkit/test-surface.mm -framework Foundation -framework IOSurface -framework CoreVideo -framework CoreFoundation -o "$RUNNER_TEMP/test-surface"
           "$RUNNER_TEMP/test-surface"
           sed 's/namespace tv315/namespace ref315/g' src/TV315Demand.h > "$RUNNER_TEMP/area-reference.h"
-          echo "abd0ec1849e73c9ca01595779fe04a01e5c55260cb99d58ee20f524e386568c7  timing-input/TrollVNC-3.15-quad.patch" | shasum -a 256 -c -
+          echo "e7b6a3f01b1db956822e3eb167f6184f9825aa1eae0df93bb037bff017940c96  timing-input/TrollVNC-3.15-quad.patch" | shasum -a 256 -c -
           git apply --check timing-input/TrollVNC-3.15-quad.patch
           git apply timing-input/TrollVNC-3.15-quad.patch
           xcrun --sdk macosx clang++ -std=c++20 -Wall -Wextra -Werror -I"$RUNNER_TEMP" -fsanitize=address,undefined devkit/test-area.cpp -framework Accelerate -o "$RUNNER_TEMP/test-area"
@@ -99,15 +99,15 @@ jobs:
           FINALPACKAGE=1 gmake clean package
       - name: Inspect package
         run: |
-          cp packages/*.tipa TrollVNC-3.15-quad1.tipa
-          shasum -a 256 TrollVNC-3.15-quad1.tipa
+          cp packages/*.tipa TrollVNC-3.15-quad2.tipa
+          shasum -a 256 TrollVNC-3.15-quad2.tipa
           unzip -q packages/*.tipa -d "$RUNNER_TEMP/inspect"
           cd "$RUNNER_TEMP/inspect/Payload/TrollVNC.app"
           test -d TrollVNCPrefs.bundle
           test -d webclients
           LC_ALL=C grep -aqF 'TV315:started:avc3' trollvncserver
           if LC_ALL=C grep -aqF 'TV315:tc1' trollvncserver; then exit 1; fi
-          LC_ALL=C grep -aqF '[quad1] [TV315:avc3]' trollvncserver
+          LC_ALL=C grep -aqF '[quad2] [TV315:avc3]' trollvncserver
           otool -L trollvncserver | grep VideoToolbox
           LC_ALL=C grep -aqF 'TV315:stopped:' trollvncserver
           for bin in TrollVNC trollvncmanager trollvncserver; do
@@ -120,7 +120,7 @@ jobs:
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: TrollVNC-3.15-quad1
-          path: TrollVNC-3.15-quad1.tipa
+          name: TrollVNC-3.15-quad2
+          path: TrollVNC-3.15-quad2.tipa
           if-no-files-found: error
           retention-days: 3

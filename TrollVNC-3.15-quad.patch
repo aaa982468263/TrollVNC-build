@@ -1,51 +1,69 @@
 diff --git a/src/TV315Demand.h b/src/TV315Demand.h
 --- a/src/TV315Demand.h
 +++ b/src/TV315Demand.h
-@@ -157,6 +157,8 @@
- static inline bool areaScale(const vImage_Buffer &src, const vImage_Buffer &dst) {
-     using Pixel = uint8_t __attribute__((ext_vector_type(4)));
-     using Sum = uint32_t __attribute__((ext_vector_type(4)));
-+    using Pixels = uint8_t __attribute__((ext_vector_type(16)));
-+    using Sums = uint32_t __attribute__((ext_vector_type(16)));
-     if (!dst.width || !dst.height || dst.width > src.width || dst.height > src.height ||
+@@ -161,14 +161,15 @@
          src.width > 8192 || src.height > 8192 || src.width * src.height > UINT32_MAX / 256)
          return false;
-@@ -172,15 +174,27 @@
+     const uint32_t w = src.width, h = src.height, dw = dst.width, dh = dst.height;
+-    const uint32_t area = w * h;
++    const bool fourRows = h == 4 * dh;
++    const uint32_t area = w * (fourRows ? 4 : h);
+     for (uint32_t y = 0; y < dh; ++y) {
+         const auto top = y * h, end = top + h;
+         const auto first = top / dh, last = (end - 1) / dh;
+         const auto a = (first + 1) * dh - top, b = end - last * dh;
+         const auto *in = static_cast<const uint8_t *>(src.data) + first * src.rowBytes;
+         auto *out = static_cast<uint8_t *>(dst.data) + y * dst.rowBytes;
+-        auto filter = [&](uint32_t steps) __attribute__((always_inline)) {
++        auto filter = [&](uint32_t steps, bool four = false) __attribute__((always_inline)) {
              Sum sum{};
              uint32_t left = w;
              for (uint32_t x = 0; x < w; ++x) {
--                auto read = [&](uint32_t j) {
--                    Pixel px;
--                    std::memcpy(&px, in + j * src.rowBytes + 4 * x, 4);
--                    return __builtin_convertvector(px, Sum);
-+                auto vertical = [&](auto px, auto mid) __attribute__((always_inline)) {
-+                    using V = decltype(mid);
-+                    auto read = [&](uint32_t j) {
-+                        std::memcpy(&px, in + j * src.rowBytes + 4 * x, sizeof(px));
-+                        return __builtin_convertvector(px, V);
-+                    };
-+                    for (uint32_t j = 1; j < steps; ++j) mid += read(j);
-+                    V v = read(0) * a;
-+                    if (steps) v += mid * dh + read(steps) * b;
-+                    return v;
+@@ -177,10 +178,30 @@
+                     std::memcpy(&px, in + j * src.rowBytes + 4 * x, 4);
+                     return __builtin_convertvector(px, Sum);
                  };
 -                Sum mid{};
 -                for (uint32_t j = 1; j < steps; ++j) mid += read(j);
 -                Sum column = read(0) * a;
 -                if (steps) column += mid * dh + read(steps) * b;
 +                Sum column;
-+                // One BGRA load per row. Only the fourth column may straddle
-+                // the output boundary. The remaining coverage guarantees all four fit.
-+                if (left > 3 * dw) {
-+                    const auto v = vertical(Pixels{}, Sums{});
-+                    sum += (v.s0123 + v.s4567 + v.s89ab) * dw;
-+                    column = v.scdef;
++                if (four && left > 3 * dw) {
++                    // Exact 4-row average. The vertical weights cancel. Keep 16-bit
++                    // sums until three complete columns are combined (at most 3060).
++                    using Bytes = uint8_t __attribute__((ext_vector_type(16)));
++                    using Block = uint16_t __attribute__((ext_vector_type(16)));
++                    Block v{};
++                    for (unsigned j = 0; j < 4; ++j) {
++                        Bytes row;
++                        std::memcpy(&row, in + j * src.rowBytes + 4 * x, sizeof(row));
++                        v += __builtin_convertvector(row, Block);
++                    }
++                    sum += __builtin_convertvector(v.s0123 + v.s4567 + v.s89ab, Sum) * dw;
++                    column = __builtin_convertvector(v.scdef, Sum);
 +                    x += 3;
 +                    left -= 3 * dw;
-+                } else column = vertical(Pixel{}, Sum{});
++                } else if (four) {
++                    column = read(0) + read(1) + read(2) + read(3);
++                } else {
++                    Sum mid{};
++                    for (uint32_t j = 1; j < steps; ++j) mid += read(j);
++                    column = read(0) * a;
++                    if (steps) column += mid * dh + read(steps) * b;
++                }
                  if (left > dw) {
                      sum += column * dw;
                      left -= dw;
+@@ -195,7 +216,8 @@
+             }
+         };
+         // Quarter-size views usually touch four or five rows. Keep the general case.
+-        if (last - first == 4) filter(4);
++        if (fourRows) filter(3, true);
++        else if (last - first == 4) filter(4);
+         else if (last - first == 3) filter(3);
+         else filter(last - first);
+     }
 diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
 --- a/src/trollvncserver.mm
 +++ b/src/trollvncserver.mm
@@ -54,20 +72,53 @@ diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
 
      // Desktop name
 -    gScreen->desktopName = strdup([[gDesktopName stringByAppendingString:@" [surface1] [TV315:avc3]"] UTF8String]);
-+    gScreen->desktopName = strdup([[gDesktopName stringByAppendingString:@" [quad1] [TV315:avc3]"] UTF8String]);
++    gScreen->desktopName = strdup([[gDesktopName stringByAppendingString:@" [quad2] [TV315:avc3]"] UTF8String]);
 
      // Server ports
      gScreen->port = gPort;
 diff --git a/devkit/test-area.cpp b/devkit/test-area.cpp
 --- a/devkit/test-area.cpp
 +++ b/devkit/test-area.cpp
-@@ -42,10 +42,16 @@
+@@ -15,23 +15,26 @@
+     vImage_Buffer src{pixels.data() + 1, h, w, pitch};
+     vImage_Buffer ref{old.data() + 1, dh, dw, stride}, dst{out.data() + 1, dh, dw, stride};
+     using Clock = std::chrono::steady_clock;
+-    const int runs = bench ? 32 : 1;
+-    double time[2]{};
++    const int runs = bench ? 54 : 1;
++    std::vector<double> time[2];
+     for (int i = 0; i < runs; ++i) {
+         // Include an almost-white pattern and guard bytes.
+-        if (!bench && w == 31 && h == 32) std::fill(pixels.begin(), pixels.end(), 255);
++        if (!bench && w == 31 && (h == 28 || h == 32)) std::fill(pixels.begin(), pixels.end(), 255);
+         pixels[1] ^= 255;
+         for (int j : {0, 1}) {
+             const int newer = (i + j) % 2;
+             auto start = Clock::now();
+             bool ok = newer ? tv315::areaScale(src, dst) : ref315::areaScale(src, ref);
+             assert(ok);
+-            if (i >= 2) time[newer] += std::chrono::duration<double, std::micro>(Clock::now()-start).count();
++            if (i >= 4) time[newer].push_back(std::chrono::duration<double, std::micro>(Clock::now()-start).count());
+         }
+         assert(old == out);
+     }
+-    if (bench) std::printf("area %ux%u to %ux%u mean us previous %.1f new %.1f\n",
+-                          w, h, dw, dh, time[0]/30, time[1]/30);
++    if (bench) {
++        for (auto &samples : time) std::sort(samples.begin(), samples.end());
++        std::printf("area %ux%u to %ux%u us p10 %.1f %.1f median %.1f %.1f p90 %.1f %.1f\n",
++                    w, h, dw, dh, time[0][5], time[1][5], time[0][25], time[1][25], time[0][45], time[1][45]);
++    }
+ }
+
+ int main(int argc, char **) {
+@@ -42,10 +45,18 @@
                  for (unsigned dw = 1; dw <= w; ++dw)
                      for (unsigned dh = 1; dh <= h; ++dh)
                          compare(w, h, dw, dh, false);
 +        for (unsigned width = 10; width <= 39; ++width)
 +            for (unsigned dw = 1; dw <= width; ++dw)
-+                compare(width, 27, dw, 7, false);
++                compare(width, 28, dw, 7, false);
 +        compare(8192, 11, 2047, 3, false);
 +        compare(8191, 19, 2048, 4, false);
          compare(31, 32, 8, 7, false);
@@ -75,6 +126,8 @@ diff --git a/devkit/test-area.cpp b/devkit/test-area.cpp
          compare(63, 61, 60, 11, false);
      }
 +    compare(1248, 2224, 312, 556, bench);
++    compare(1252, 2224, 313, 556, bench);
++    compare(1251, 2224, 313, 556, bench);
      compare(1246, 2216, 311, 554, bench);
      compare(1242, 2208, 310, 552, bench);
      compare(1242, 2206, 311, 552, bench);
