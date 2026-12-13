@@ -40,11 +40,12 @@ diff --git a/src/TV315Timing.h b/src/TV315Timing.h
 new file mode 100644
 --- /dev/null
 +++ b/src/TV315Timing.h
-@@ -0,0 +1,189 @@
+@@ -0,0 +1,266 @@
 +// GPL-2.0-only. Diagnostic build for a single local test viewer.
 +#pragma once
 +#include <atomic>
 +#include <chrono>
++#include <cstddef>
 +#include <cstring>
 +#include <mutex>
 +#include <string>
@@ -69,7 +70,23 @@ new file mode 100644
 +struct Sample {
 +    Us count, total, peak, bytes, errors;
 +};
++// The send buffer includes in-flight bytes. No attempt to infer one-way delay.
++struct Sender {
++    Us samples, errors, retransBytes, bufferPeak, bufferLast, rttPeakMs;
++    Us recovery, zeroWindow, gapUs, pendingUs, requestNo;
++};
++struct Probe {
++    int fd = -1;
++    Us last = 0, retrans = 0, requests = 0, afterUpdate = 0;
++    bool baseline = false;
++};
++static Probe probe;
++static void releaseProbe() {
++    if (probe.fd >= 0) close(probe.fd);
++    probe = Probe{};
++}
 +struct Bucket {
++    Sender sender;
 +    Sample samples[StageCount];
 +    int thermalPlusOne;
 +};
@@ -83,7 +100,45 @@ new file mode 100644
 +static Us epoch = 0, elapsed = 0, pending = 0;
 +static thread_local Us updateStart = 0;
 +
++// Called with guard held. A private descriptor keeps capture callbacks from
++// observing a recycled descriptor after disconnect. Never read/write on it.
++static void sampleSender(Us t) {
++    if (t < epoch || t - epoch >= limit || t < probe.last) return;
++    auto &s = buckets[(t - epoch) / 1000000].sender;
++    struct tcp_connection_info info{};
++    socklen_t size = sizeof(info);
++    const auto required = offsetof(struct tcp_connection_info, tcpi_txretransmitbytes)
++        + sizeof(info.tcpi_txretransmitbytes);
++    if (probe.fd < 0 || getsockopt(probe.fd, IPPROTO_TCP, TCP_CONNECTION_INFO,
++                                  &info, &size) != 0 || size < required) {
++        ++s.errors;
++        probe.baseline = false;
++        probe.afterUpdate = 0;
++        return;
++    }
++    ++s.samples;
++    if (probe.last && t - probe.last > s.gapUs) s.gapUs = t - probe.last;
++    probe.last = t;
++    const Us retrans = info.tcpi_txretransmitbytes;
++    if (probe.baseline) {
++        if (retrans >= probe.retrans) s.retransBytes += retrans - probe.retrans;
++        else ++s.errors;
++    }
++    probe.baseline = true;
++    probe.retrans = retrans;
++    s.bufferLast = info.tcpi_snd_sbbytes;
++    if (s.bufferLast > s.bufferPeak) s.bufferPeak = s.bufferLast;
++    if (info.tcpi_rttcur > s.rttPeakMs) s.rttPeakMs = info.tcpi_rttcur;
++    s.recovery += (info.tcpi_flags & TCPCI_FLAG_LOSSRECOVERY) != 0;
++    s.zeroWindow += info.tcpi_snd_wnd == 0;
++    if (!s.bufferLast) probe.afterUpdate = 0;
++    if (probe.afterUpdate && t >= probe.afterUpdate && t - probe.afterUpdate > s.pendingUs) {
++        s.pendingUs = t - probe.afterUpdate;
++        s.requestNo = probe.requests;
++    }
++}
 +static void clear() {
++    releaseProbe();
 +    active.store(false);
 +    owner = nullptr;
 +    epoch = elapsed = pending = 0;
@@ -100,13 +155,22 @@ new file mode 100644
 +    if (!active.load() || begin < epoch || begin > end) return;
 +    if (end - epoch >= limit) {
 +        elapsed = limit;
++        releaseProbe();
 +        active.store(false);
 +        return;
 +    }
 +    auto &bucket = buckets[(end - epoch) / 1000000];
 +    if (stage == Request) {
++        sampleSender(now());
++        probe.afterUpdate = 0;
++        ++probe.requests;
 +        if (pending) pending = 1; // Several requests may be coalesced.
 +        else pending = begin;
++    }
++    if (stage == Update || stage == Capture || stage == Unchanged) {
++        if (stage == Update && !failed && !pending && probe.requests)
++            probe.afterUpdate = end;
++        sampleSender(now());
 +    }
 +    auto &sample = bucket.samples[stage];
 +    const Us duration = stage == Request || stage == Drop ? 0 : end - begin;
@@ -129,6 +193,7 @@ new file mode 100644
 +    if (!active.load()) return;
 +    std::lock_guard<std::mutex> lk(guard);
 +    if (!active.load() || updateStart < epoch || updateStart - epoch >= limit) return;
++    probe.afterUpdate = 0;
 +    if (pending > 1 && pending <= updateStart) {
 +        auto &s = buckets[(updateStart - epoch) / 1000000].samples[RequestWait];
 +        const Us dt = updateStart - pending;
@@ -157,15 +222,20 @@ new file mode 100644
 +            if (owner) return {};
 +            clear();
 +            owner = cl;
++            probe.fd = fcntl(cl->sock, F_DUPFD_CLOEXEC, 0);
 +            epoch = now();
++            sampleSender(epoch);
 +            active.store(true);
-+            return "TV315:started";
++            return "TV315:started:send1";
 +        }
 +        if (owner != cl) return {};
 +        if (length == 10 && !std::memcmp(cmd + 6, "stop", 4)) {
 +            if (active.exchange(false)) {
-+                elapsed = now() - epoch;
++                const Us t = now();
++                elapsed = t - epoch;
 +                if (elapsed > limit) elapsed = limit;
++                sampleSender(t);
++                releaseProbe();
 +            }
 +            return "TV315:stopped:" + std::to_string(elapsed);
 +        }
@@ -189,6 +259,13 @@ new file mode 100644
 +            out += ",";
 +            out += std::to_string(v);
 +        }
++    }
++    const auto &tx = b.sender;
++    out += ";send1";
++    for (Us v : {tx.samples, tx.errors, tx.retransBytes, tx.bufferPeak, tx.bufferLast,
++                 tx.rttPeakMs, tx.recovery, tx.zeroWindow, tx.gapUs, tx.pendingUs, tx.requestNo}) {
++        out += ",";
++        out += std::to_string(v);
 +    }
 +    return out;
 +}
