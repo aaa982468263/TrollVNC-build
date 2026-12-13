@@ -61,7 +61,7 @@ jobs:
             xcrun --sdk macosx clang++ -std=c++20 "$mode" -I"$RUNNER_TEMP" devkit/test-area.cpp -framework Accelerate -o "$RUNNER_TEMP/bench-area"
             "$RUNNER_TEMP/bench-area" bench
           done
-          echo "2181158bf14fe28754cb6408e7bc0aec3d4253b3565094a2ee304829b2d7ffa0  timing-input/TrollVNC-3.15-surface.patch" | shasum -a 256 -c -
+          echo "3d39bd2327ab4910f6352c6a594faa3a652c9fd923a796a8e4f8227f71fcbb80  timing-input/TrollVNC-3.15-surface.patch" | shasum -a 256 -c -
           git apply --check timing-input/TrollVNC-3.15-surface.patch
           git apply timing-input/TrollVNC-3.15-surface.patch
           if grep -E 'IOSurfaceAccelerator|CMSampleBuffer' src/ScreenCapturer.mm src/ScreenCapturer.h; then exit 1; fi
