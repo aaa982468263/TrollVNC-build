@@ -46,7 +46,7 @@ jobs:
           echo "8da77e1b0aea594ae46583db6259d89094936cba20026b4c049d48795117cb82  timing-input/TrollVNC-3.15-direct.patch" | shasum -a 256 -c -
           git apply --check timing-input/TrollVNC-3.15-direct.patch
           git apply timing-input/TrollVNC-3.15-direct.patch
-          echo "b6d800f7e775da9e59869b90cf76da86519ea1f88928ded6d0286e75dd4b1ae4  timing-input/TrollVNC-3.15-avc.patch" | shasum -a 256 -c -
+          echo "a71296df02330153c4ab0af28f29f63e49b89c54f9f7645571c490ba39ae21cc  timing-input/TrollVNC-3.15-avc.patch" | shasum -a 256 -c -
           git apply --check timing-input/TrollVNC-3.15-avc.patch
           git apply timing-input/TrollVNC-3.15-avc.patch
           python3 devkit/prepare-timing.py

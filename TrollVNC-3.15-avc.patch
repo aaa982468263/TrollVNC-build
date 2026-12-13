@@ -32,16 +32,17 @@ diff --git a/src/TV315Timing.h b/src/TV315Timing.h
  #include <string>
  #include <jpeg/turbojpeg.h>
  #include <rfb/rfb.h>
-@@ -13,6 +15,8 @@
+@@ -13,6 +15,9 @@
  #include <rfb/rfbregion.h>
  }
  static bool tv315SingleViewer();
 +static bool tv315VideoViewer();
++static unsigned tv315RateLimit();
 +static void tv315DisplayRate(unsigned hz);
 
  namespace tv315 {
  using Us = unsigned long long;
-@@ -22,10 +26,10 @@
+@@ -22,10 +27,10 @@
  }
 
  enum Stage { Request, RequestWait, Capture, Unchanged, Rotate, Resize, Lock, Mark,
@@ -54,7 +55,7 @@ diff --git a/src/TV315Timing.h b/src/TV315Timing.h
  };
  static_assert(sizeof(names) / sizeof(*names) == StageCount, "timing stage mismatch");
 
-@@ -64,6 +68,33 @@
+@@ -64,6 +69,34 @@
  static CaptureBudget captures; // Main display-link thread only.
  static std::atomic<bool> feeding{false};
  static FeedWindow feedWindow;
@@ -62,7 +63,8 @@ diff --git a/src/TV315Timing.h b/src/TV315Timing.h
 +static unsigned linkedRate = 0;
 +static bool rateQueued = false;
 +static void setRate(unsigned hz) {
-+    if (linkedRate == hz) return;
++    // A population change (zero) must re-evaluate the single-viewer default.
++    if (hz && linkedRate == hz) return;
 +    linkedRate = hz;
 +    if (rateQueued) return;
 +    rateQueued = true;
@@ -88,7 +90,7 @@ diff --git a/src/TV315Timing.h b/src/TV315Timing.h
  static thread_local Us feedFrameEpoch = 0;
  static Us epoch = 0, elapsed = 0, pending = 0;
  static thread_local Us updateStart = 0;
-@@ -112,14 +143,14 @@
+@@ -112,14 +145,14 @@
      if (!feeding.load() || !active.load()) return false;
      struct tcp_connection_info info{};
      socklen_t size = sizeof(info);
@@ -106,7 +108,7 @@ diff --git a/src/TV315Timing.h b/src/TV315Timing.h
          feedFrameEpoch = epoch;
          return true;
      }
-@@ -135,8 +166,11 @@
+@@ -135,8 +168,11 @@
      {
          std::lock_guard<std::mutex> lk(guard);
          if (feeding.load() && active.load() && feedFrameEpoch == epoch && owner == cl && clients == 1) {
@@ -120,7 +122,7 @@ diff --git a/src/TV315Timing.h b/src/TV315Timing.h
          }
      }
      pthread_mutex_unlock(&cl->updateMutex);
-@@ -152,23 +186,25 @@
+@@ -152,23 +188,25 @@
          cl->screen->width / 2 != (int)small.width || cl->screen->height / 2 != (int)small.height ||
          s->width != (int)small.width || s->height != (int)small.height ||
          s->paddedWidthInBytes != (int)small.rowBytes) {
@@ -150,7 +152,7 @@ diff --git a/src/TV315Timing.h b/src/TV315Timing.h
      releaseProbe();
      active.store(false);
      owner = nullptr;
-@@ -180,6 +216,7 @@
+@@ -180,6 +218,7 @@
      clients += delta;
      viewers.store(clients);
      ++requested;
@@ -158,7 +160,7 @@ diff --git a/src/TV315Timing.h b/src/TV315Timing.h
      clear(); // Never mix two viewers or carry counters across connections.
  }
  static void interval(Stage stage, Us begin, Us end, Us bytes = 0, bool failed = false) {
-@@ -188,7 +225,9 @@
+@@ -188,7 +227,9 @@
      if (!active.load() || begin < epoch || begin > end) return;
      if (end - epoch >= limit) {
          elapsed = limit;
@@ -169,20 +171,21 @@ diff --git a/src/TV315Timing.h b/src/TV315Timing.h
          releaseProbe();
          active.store(false);
          return;
-@@ -253,6 +292,12 @@
+@@ -253,6 +294,13 @@
      {
          std::lock_guard<std::mutex> lk(guard);
          if (clients != 1) return {};
 +        if (length == 9 && cmd[6] == 'r') {
-+            const auto hz = parseRate(cmd + 7);
++            std::string reply(cmd, length);
++            const auto hz = applyLimit(&reply[7], tv315RateLimit());
 +            if (!hz || !tv315SingleViewer()) return {};
 +            setRate(hz);
-+            return std::string(cmd, length);
++            return reply;
 +        }
          if (length == 11 && !std::memcmp(cmd + 6, "start", 5)) {
              if (owner) return {};
              clear();
-@@ -261,20 +306,23 @@
+@@ -261,20 +309,23 @@
              epoch = now();
              sampleSender(epoch);
              active.store(true);
@@ -212,7 +215,7 @@ diff --git a/src/TV315Timing.h b/src/TV315Timing.h
              if (active.exchange(false)) {
                  const Us t = now();
                  elapsed = t - epoch;
-@@ -320,9 +368,10 @@
+@@ -320,9 +371,10 @@
      // Serialize with the original update thread. No stats lock held here.
      pthread_mutex_lock(&cl->sendMutex);
      if (cl->ublen == 0 && rfbSendTextChatMessage(cl, (uint32_t)out.size(), out.data()) &&
@@ -224,7 +227,7 @@ diff --git a/src/TV315Timing.h b/src/TV315Timing.h
              feedWindow = {};
              captures.preview.store(true);
              feeding.store(true);
-@@ -360,3 +409,60 @@
+@@ -360,3 +412,60 @@
      tv315::record(tv315::Write, t, rc > 0 && len > 0 ? (unsigned)len : 0, rc <= 0);
      return rc;
  }
@@ -288,12 +291,19 @@ diff --git a/src/TV315Timing.h b/src/TV315Timing.h
 diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
 --- a/src/trollvncserver.mm
 +++ b/src/trollvncserver.mm
-@@ -1971,6 +1971,17 @@
+@@ -1971,6 +1971,24 @@
  #pragma mark - Display Hooks
 
  static std::atomic<int> gInflight(0);
 +
++static unsigned tv315RateLimit() {
++    return (unsigned)gFpsMax; // Zero means unspecified. Never overwrite the saved preference.
++}
++
 +static void tv315DisplayRate(unsigned hz) {
++    if (!hz && !gFpsMin && !gFpsPref && !gFpsMax &&
++        (!tv315::viewers.load() || tv315SingleViewer()))
++        hz = tv315::defaultRate;
 +    const int fps = (int)tv315::cadence(hz);
 +    [[ScreenCapturer sharedCapturer] setPreferredFrameRateWithMin:(fps ? fps : gFpsMin)
 +                                                      preferred:(fps ? fps : gFpsPref)
@@ -306,7 +316,7 @@ diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
 
  static bool tv315SingleViewer() {
      return tv315::viewers.load() == 1 && !gAsyncSwapEnabled && gFullscreenThresholdPercent == 0;
-@@ -4526,7 +4537,7 @@
+@@ -4526,7 +4544,7 @@
      gScreen->frameBuffer = (char *)gFrontBuffer;
 
      // Desktop name
@@ -558,7 +568,7 @@ new file mode 100644
 diff --git a/src/TV315Demand.h b/src/TV315Demand.h
 --- a/src/TV315Demand.h
 +++ b/src/TV315Demand.h
-@@ -9,6 +9,31 @@
+@@ -9,6 +9,39 @@
  #include <cstring>
 
  namespace tv315 {
@@ -568,6 +578,14 @@ diff --git a/src/TV315Demand.h b/src/TV315Demand.h
 +    if (s[0] < '0' || s[0] > '9' || s[1] < '0' || s[1] > '9') return 0;
 +    const unsigned hz = (s[0] - '0') * 10 + (s[1] - '0');
 +    return hz > nativeRate ? 0 : hz ? hz : nativeRate;
++}
++// Preserve the exact r00 (unlimited) token unless the phone actually limits it.
++inline unsigned applyLimit(char *digits, unsigned maximum) {
++    const auto hz = parseRate(digits);
++    if (!maximum || hz <= maximum) return hz;
++    digits[0] = '0' + maximum / 10;
++    digits[1] = '0' + maximum % 10;
++    return maximum;
 +}
 +inline unsigned cadence(unsigned hz) {
 +    while (hz && nativeRate % hz) ++hz;
@@ -590,7 +608,7 @@ diff --git a/src/TV315Demand.h b/src/TV315Demand.h
  // The network thread grants one preview after sending. Only the display link
  // updates the remaining fields. A preview never keeps an idle screen active.
  struct CaptureBudget {
-@@ -17,7 +42,15 @@
+@@ -17,7 +50,15 @@
      uint64_t ticket = 0;
      uint64_t due = 0;
      uint64_t attempt = 0;
@@ -607,7 +625,7 @@ diff --git a/src/TV315Demand.h b/src/TV315Demand.h
      bool start(uint64_t now, uint64_t requested, bool single, bool busy) {
          ticket = requested;
          if (!single) return true;
-@@ -26,9 +59,13 @@
+@@ -26,9 +67,13 @@
          // arbitrary clock boundary must not halve a native 12 Hz stream.
          const uint64_t step = 1000000 / rate;
          if (now < due || (attempt && now - attempt < step / 2)) return false;
@@ -623,7 +641,7 @@ diff --git a/src/TV315Demand.h b/src/TV315Demand.h
          else due += step;
          attempt = now;
          return true;
-@@ -38,14 +75,10 @@
+@@ -38,14 +83,10 @@
 
  // Opt-in preview only. No catch-up burst, even on a jittery display link.
  struct FeedWindow {
@@ -645,7 +663,7 @@ diff --git a/src/TV315Demand.h b/src/TV315Demand.h
 diff --git a/devkit/test-demand.cpp b/devkit/test-demand.cpp
 --- a/devkit/test-demand.cpp
 +++ b/devkit/test-demand.cpp
-@@ -209,7 +209,26 @@
+@@ -209,7 +209,32 @@
          assert(jitter.start(30000000, 1000, true, false));
          assert(!jitter.start(30016000, 1001, true, false));
      }
@@ -653,6 +671,12 @@ diff --git a/devkit/test-demand.cpp b/devkit/test-demand.cpp
 +    assert(tv315::parseRate("00") == 60 && tv315::parseRate("60") == 60);
 +    assert(tv315::parseRate("01") == 1 && tv315::parseRate("24") == 24);
 +    assert(!tv315::parseRate("61") && !tv315::parseRate("0x") && !tv315::parseRate("-1"));
++    char high[] = "20", low[] = "08", unlimited[] = "00", blank[] = "20";
++    assert(tv315::applyLimit(high, 12) == 12 && !std::strcmp(high, "12"));
++    assert(tv315::applyLimit(low, 12) == 8 && !std::strcmp(low, "08"));
++    assert(tv315::applyLimit(blank, 0) == 20 && !std::strcmp(blank, "20"));
++    assert(tv315::applyLimit(unlimited, 0) == 60 && !std::strcmp(unlimited, "00"));
++    assert(tv315::applyLimit(unlimited, 12) == 12 && !std::strcmp(unlimited, "12"));
 +    for (unsigned hz = 1; hz <= 60; ++hz) {
 +        const unsigned ticks = tv315::cadence(hz);
 +        assert(ticks >= hz && ticks <= 60 && 60 % ticks == 0);
@@ -673,7 +697,7 @@ diff --git a/devkit/test-demand.cpp b/devkit/test-demand.cpp
      std::mt19937 rng(315);
      for (int width : {1, 63, 64, 65, 554, 1104, 2208}) {
          const int height = width * 9 / 16 + 1;
-@@ -229,5 +248,5 @@
+@@ -229,5 +254,5 @@
          const auto r = tv315::changedArea(a.data(), b.data(), width, height);
          assert(!r.left && !r.top && r.right == width && r.bottom == height);
      }
