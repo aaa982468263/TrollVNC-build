@@ -1,0 +1,238 @@
+diff --git a/src/TV315Demand.h b/src/TV315Demand.h
+--- a/src/TV315Demand.h
++++ b/src/TV315Demand.h
+@@ -16,7 +16,7 @@
+     uint64_t due = 0;
+     uint64_t attempt = 0;
+     uint64_t coolSince = 0;
+-    unsigned rate = 12;
++    std::atomic<unsigned> rate{12};
+     void updateThermal(uint64_t now, unsigned target) {
+         if (target <= rate) {
+             rate = target;
+@@ -122,4 +122,14 @@
+     if (pixels * 4 >= static_cast<uint64_t>(w) * h * 3) return full;
+     return r;
+ }
++// LibVNCServer keeps update regions in the original (possibly odd) dimensions.
++// A half-size preview is tightly packed, as is a 32-bit scaled RFB screen.
++static inline Area updatePreview(const vImage_Buffer &small, void *out, int w, int h) {
++    const int sw = w / 2, sh = h / 2;
++    const auto r = changedArea(out, small.data, sw, sh);
++    if (!r.right) return r;
++    std::memcpy(out, small.data, small.rowBytes * small.height);
++    return {r.left * 2, r.top * 2, r.right == sw ? w : r.right * 2,
++            r.bottom * 2 + (h & 1)};
++}
+ } // namespace tv315
+diff --git a/src/TV315Timing.h b/src/TV315Timing.h
+--- a/src/TV315Timing.h
++++ b/src/TV315Timing.h
+@@ -141,6 +141,32 @@
+     }
+     pthread_mutex_unlock(&cl->updateMutex);
+ }
++// With sendMutex held, do not expose this client's scaled buffer to a different
++// session. Bypass the second resample and wake the normal encoder only on changes.
++static void publishPreview(rfbClientPtr cl, const vImage_Buffer &small) {
++    std::lock_guard<std::mutex> lk(guard);
++    if (!feeding.load() || !active.load() || feedFrameEpoch != epoch || owner != cl || clients != 1)
++        return;
++    const auto s = cl->scaledScreen;
++    if (!s || s == cl->screen || !s->frameBuffer || s->bitsPerPixel != 32 ||
++        cl->screen->width / 2 != (int)small.width || cl->screen->height / 2 != (int)small.height ||
++        s->width != (int)small.width || s->height != (int)small.height ||
++        s->paddedWidthInBytes != (int)small.rowBytes) {
++        feeding.store(false);
++        return;
++    }
++    const auto r = updatePreview(small, s->frameBuffer, cl->screen->width, cl->screen->height);
++    if (r.right) {
++        auto area = sraRgnCreateRect(r.left, r.top, r.right, r.bottom);
++        if (!area) { feeding.store(false); return; }
++        sraRgnOr(cl->modifiedRegion, area);
++        sraRgnDestroy(area);
++        sraRgnOr(cl->requestedRegion, cl->modifiedRegion);
++        pthread_cond_signal(&cl->updateCond);
++        captures.published();
++    }
++}
++
+ static void clear() {
+     feeding.store(false);
+     releaseProbe();
+@@ -235,11 +261,16 @@
+             epoch = now();
+             sampleSender(epoch);
+             active.store(true);
+-            return "TV315:started:feed1";
++            return "TV315:started:feed2";
+         }
+         if (owner != cl) return {};
++        if (length == 10 && !std::memcmp(cmd + 6, "heat", 4) && active.load()) {
++            return "TV315:heat:" + std::to_string((int)[NSProcessInfo processInfo].thermalState)
++                + ":" + std::to_string(captures.rate.load());
++        }
+         if (length == 10 && !std::memcmp(cmd + 6, "feed", 4)) {
+             if (!active.load() || feeding.load() || probe.fd < 0 || !tv315SingleViewer() ||
++                captures.rate.load() != 12 || [NSProcessInfo processInfo].thermalState >= NSProcessInfoThermalStateSerious ||
+                 now() - epoch >= 5000000) return "TV315:unavailable";
+             return "TV315:feed";
+         }
+diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
+--- a/src/trollvncserver.mm
++++ b/src/trollvncserver.mm
+@@ -1976,6 +1976,8 @@
+     return tv315::viewers.load() == 1 && !gAsyncSwapEnabled && gFullscreenThresholdPercent == 0;
+ }
+
++// Display link only. Rebuild the full buffer even when the last preview is static.
++static bool previewStale = false;
+ extern "C" bool tv315CanCapture() {
+     // No client pointers cross threads. Preserve custom tiling and multi-viewer behavior.
+     const auto now = tv315::now();
+@@ -1984,12 +1986,15 @@
+         const auto state = [NSProcessInfo processInfo].thermalState;
+         tv315::captures.updateThermal(now, state >= NSProcessInfoThermalStateCritical ? 1u :
+                                            state >= NSProcessInfoThermalStateSerious ? 6u : 12u);
++        if (tv315::captures.rate.load() != 12) tv315::feeding.store(false);
+         checkAt = now + 1000000;
+     }
+     if (!tv315::captures.start(now, tv315::requested.load(), tv315SingleViewer(),
+                               gInflight.load(std::memory_order_relaxed) > 0)) return false;
+     tv315::feedFrameEpoch = 0;
+-    return !tv315::feeding.load() || tv315::feedReady(now);
++    if (tv315::feeding.load() && !tv315::feedReady(now)) return false;
++    if (previewStale && !tv315::feedFrameEpoch) [[ScreenCapturer sharedCapturer] forceNextFrameUpdate];
++    return true;
+ }
+
+ // Track encode life-cycle to provide backpressure via inflight counter
+@@ -2340,11 +2345,14 @@
+     // dimensions differ by a few pixels keep the original pad/crop behavior.
+     const bool dirtyDisabled = gFullscreenThresholdPercent == 0;
+     static int sLastRotQ = -1;
+-    const bool rotationChanged = sLastRotQ >= 0 && sLastRotQ != rotQ;
+-    const vImage_Buffer dst = {gBackBuffer, (size_t)gHeight, (size_t)gWidth, (size_t)gWidth * 4};
++    const bool direct = tv315::feedFrameEpoch && tv315SingleViewer() && !gCursorEnabled &&
++        sLastRotQ == rotQ && gBytesPerPixel == 4 && gWidth >= 4 && gHeight >= 2;
++    const bool rotationChanged = previewStale || (sLastRotQ >= 0 && sLastRotQ != rotQ);
++    const size_t outW = direct ? gWidth / 2 : gWidth, outH = direct ? gHeight / 2 : gHeight;
++    const vImage_Buffer dst = {gBackBuffer, outH, outW, outW * 4};
+     const vImage_Buffer src = {base, height, width, srcBPR};
+     const auto aligned = tv315::beforeTurn(dst, rotQ, nullptr);
+-    const bool scale = abs((int)width - (int)aligned.width) > cNoScalePadThresholdPx ||
++    const bool scale = direct || abs((int)width - (int)aligned.width) > cNoScalePadThresholdPx ||
+                        abs((int)height - (int)aligned.height) > cNoScalePadThresholdPx;
+     vImage_Buffer pixels = src;
+     uint64_t scaleTime = 0, turnTime = 0;
+@@ -2405,6 +2413,27 @@
+     TVLogVerbose(@"unlock pixel buffer took %.3f ms", __tv_msUnlock);
+ #endif
+
++    if (direct) {
++        // The original front buffer stays valid until the next full refresh.
++        // Hold a live client reference only during the short publication step.
++        previewStale = true;
++        const auto begin = tv315::now();
++        auto it = rfbGetClientIterator(gScreen);
++        if (auto cl = rfbClientIteratorNext(it)) {
++            pthread_mutex_lock(&cl->sendMutex);
++            const auto acquired = tv315::now();
++            pthread_mutex_lock(&cl->updateMutex);
++            tv315::publishPreview(cl, dst);
++            pthread_mutex_unlock(&cl->updateMutex);
++            pthread_mutex_unlock(&cl->sendMutex);
++            const auto released = tv315::now();
++            tv315::interval(tv315::Lock, begin, acquired);
++            tv315::interval(tv315::Mark, acquired, released);
++        }
++        rfbReleaseClientIterator(it);
++        return;
++    }
++    previewStale = false;
+     // If rotation just changed, force a full-screen update and reset dirty state
+     // to avoid mixing hashes/pending dirties from the previous orientation.
+     if (rotationChanged) {
+diff --git a/devkit/test-demand.cpp b/devkit/test-demand.cpp
+--- a/devkit/test-demand.cpp
++++ b/devkit/test-demand.cpp
+@@ -39,11 +39,71 @@
+     assert(mean < 1.0 && tail < 0.01);
+ }
+
++// Known 1-pixel strokes at final resolution. The reference has integer 4:1
++// geometry so the two 2:1 stages and the single 4:1 stage have identical phase.
++// The 2x2 mean models the connection step, without the encoder or network.
++static void compareStrokes() {
++    constexpr int w = 554, h = 311;
++    static constexpr unsigned digits[][7] = {
++        {14,17,19,21,25,17,14}, {4,12,4,4,4,4,14}, {14,17,1,2,4,8,31},
++        {30,1,1,14,1,1,30}, {2,6,10,18,31,2,2}, {31,16,16,30,1,1,30},
++        {14,16,16,30,17,17,14}, {31,1,2,4,8,8,8}, {14,17,17,14,17,17,14}, {14,17,17,15,1,1,14}
++    };
++    std::vector<uint32_t> src(16*w*h), mid(4*w*h), out(w*h);
++    auto ink = [](int x, int y) {
++        return y % 10 < 7 && (digits[(x/7)%10][y%10] & (64u >> (x%7))) != 0;
++    };
++    for (int y = 0; y < h*4; ++y)
++        for (int x = 0; x < w*4; ++x)
++            src[y*w*4+x] = ink(x/4,y/4) ? 0xffffffff : 0xff000000;
++    vImage_Buffer a{src.data(),h*4,w*4,w*16}, b{mid.data(),h*2,w*2,w*8}, c{out.data(),h,w,w*4};
++    assert(!vImageScale_ARGB8888(&a,&b,nullptr,kvImageHighQualityResampling));
++    assert(!vImageScale_ARGB8888(&a,&c,nullptr,kvImageHighQualityResampling));
++    int lost[2]{};
++    double error[2]{};
++    for (int y = 0; y < h; ++y) {
++        for (int x = 0; x < w; ++x) {
++            const auto p = mid.data()+4*y*w+2*x;
++            const int pair = ((p[0]&255)+(p[1]&255)+(p[2*w]&255)+(p[2*w+1]&255))/4;
++            const int values[] = {pair, int(out[y*w+x]&255)};
++            for (int i : {0,1}) {
++                lost[i] += ((values[i] >= 128) != ink(x,y));
++                error[i] += std::abs(values[i] - 255*int(ink(x,y)));
++            }
++        }
++    }
++    std::printf("strokes 2-stage vs direct error %.3f %.3f threshold mismatches %d %d\n",
++                error[0]/(w*h), error[1]/(w*h), lost[0], lost[1]);
++    assert(lost[1] <= lost[0] && error[1] <= error[0]+1.0);
++}
++
+ int main() {
++    compareStrokes();
+     compareTurns(1, 1104, 621);
+     compareTurns(3, 1104, 621);
+     compareTurns(2, 624, 1109);
+     compareTurns(1, 1108, 623);
++    compareTurns(1, 554, 311);
++    compareTurns(3, 554, 311);
++    for (int h : {620, 623, 625}) {
++        const int w = 1108, sw = w / 2, sh = h / 2;
++        std::vector<uint32_t> old(sw * sh + 1), fresh(sw * sh);
++        old.back() = 42;
++        vImage_Buffer small{fresh.data(), size_t(sh), size_t(sw), size_t(sw) * 4};
++        auto update = [&]() { return tv315::updatePreview(small, old.data(), w, h); };
++        assert(!update().right);
++        for (int y : {0, 64, 130, sh - 1}) {
++            for (int x : {0, 65, sw - 1}) {
++                fresh[y * sw + x] ^= 1;
++                const auto r = update();
++                assert(0 <= r.left && r.left <= 2 * x && r.right >= 2 * (x + 1) && r.right <= w);
++                assert(0 <= r.top && r.top <= 2 * y && r.bottom >= 2 * (y + 1) && r.bottom <= h);
++                if (y == sh - 1) assert(r.bottom == h);
++                if (x == sw - 1) assert(r.right == w);
++                assert(old.back() == 42 && !update().right);
++            }
++        }
++    }
+     tv315::FeedWindow feed;
+     assert(!feed.allow(1000, 1, 65535, false));
+     assert(!feed.allow(1000, 0, 0, false));
+@@ -133,5 +193,5 @@
+         const auto r = tv315::changedArea(a.data(), b.data(), width, height);
+         assert(!r.left && !r.top && r.right == width && r.bottom == height);
+     }
+-    std::puts("demand2: capture gate and changed bounds passed");
++    std::puts("feed2: capture gate and changed bounds passed");
+ }

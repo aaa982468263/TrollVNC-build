@@ -1,4 +1,4 @@
-name: Build TrollVNC opt-in feed 3.15
+name: Build TrollVNC direct preview 3.15
 on:
   push:
     branches: [codex/timing-315]
@@ -45,6 +45,9 @@ jobs:
           echo "871f1207ff28eaa9be8797b922761e2fa71994f27c89c01f7a9f37b74bb4224f  timing-input/TrollVNC-3.15-feed.patch" | shasum -a 256 -c -
           git apply --check timing-input/TrollVNC-3.15-feed.patch
           git apply timing-input/TrollVNC-3.15-feed.patch
+          echo "5c0183a394be0c83f49b7560a7578b0f754ff1ac3a98c0dd94e8eb195856feb9  timing-input/TrollVNC-3.15-direct.patch" | shasum -a 256 -c -
+          git apply --check timing-input/TrollVNC-3.15-direct.patch
+          git apply timing-input/TrollVNC-3.15-direct.patch
           xcrun --sdk macosx clang++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined devkit/test-demand.cpp -framework Accelerate -o "$RUNNER_TEMP/test-demand"
           "$RUNNER_TEMP/test-demand"
       - name: Prepare build tools
@@ -67,13 +70,13 @@ jobs:
           FINALPACKAGE=1 gmake clean package
       - name: Inspect package
         run: |
-          cp packages/*.tipa TrollVNC-3.15-feed1.tipa
-          shasum -a 256 TrollVNC-3.15-feed1.tipa
+          cp packages/*.tipa TrollVNC-3.15-feed2.tipa
+          shasum -a 256 TrollVNC-3.15-feed2.tipa
           unzip -q packages/*.tipa -d "$RUNNER_TEMP/inspect"
           cd "$RUNNER_TEMP/inspect/Payload/TrollVNC.app"
           test -d TrollVNCPrefs.bundle
           test -d webclients
-          LC_ALL=C grep -aqF 'TV315:started:feed1' trollvncserver
+          LC_ALL=C grep -aqF 'TV315:started:feed2' trollvncserver
           LC_ALL=C grep -aqF 'TV315:stopped:' trollvncserver
           for bin in TrollVNC trollvncmanager trollvncserver; do
             file "$bin"
@@ -85,7 +88,7 @@ jobs:
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: TrollVNC-3.15-feed1
-          path: TrollVNC-3.15-feed1.tipa
+          name: TrollVNC-3.15-feed2
+          path: TrollVNC-3.15-feed2.tipa
           if-no-files-found: error
           retention-days: 3
