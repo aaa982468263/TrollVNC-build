@@ -1,0 +1,393 @@
+diff --git a/src/ScreenCapturer.h b/src/ScreenCapturer.h
+--- a/src/ScreenCapturer.h
++++ b/src/ScreenCapturer.h
+@@ -18,33 +18,15 @@
+ #ifndef ScreenCapturer_h
+ #define ScreenCapturer_h
+
+-#import <CoreMedia/CoreMedia.h>
+ #import <CoreVideo/CoreVideo.h>
+ #import <Foundation/Foundation.h>
+
+ NS_ASSUME_NONNULL_BEGIN
+
+-/**
+- ScreenCapturer
+- ----------------
+- A singleton that captures the device screen into an IOSurface and produces
+- CMSampleBufferRef frames on a CADisplayLink-driven cadence. Intended for use
+- by encoders/streamers that require CVPixelBuffer-backed sample buffers.
++// The main-thread callback borrows the same BGRA buffer until it returns.
++// The timestamp includes any wait for CPU access in the capture measurement.
++typedef void (^TV315FrameHandler)(CVPixelBufferRef frame, unsigned long long started);
+
+- Threading & lifetime:
+- - startCapture/endCapture must be called on the main thread (internally uses CADisplayLink on main run loop).
+- - The provided frame handler is invoked on the main thread.
+- - ARC only.
+-
+- Performance & format:
+- - Uses IOSurface + CoreAnimation render server to copy screen contents.
+- - Zero-copy wrapping via CVPixelBufferCreateWithIOSurface.
+- - Pixel format is ARGB as defined by sharedRenderProperties.
+-
+- Debug stats (DEBUG builds only):
+- - Average FPS is periodically logged over a configurable window.
+- - Instantaneous FPS is computed from CADisplayLink.duration and can be smoothed with EMA.
+- */
+ @interface ScreenCapturer : NSObject
+
+ /** Returns the shared singleton instance. */
+@@ -60,20 +42,8 @@
+  */
+ @property(nonatomic, strong, readonly) NSDictionary *renderProperties;
+
+-/**
+- Start screen capture. The frame handler will be called on the main thread for
+- each captured frame with a CMSampleBufferRef referencing a CVPixelBuffer backed
+- by the current IOSurface.
+-
+- If capture is already active, this replaces the frame handler for subsequent frames
+- without restarting the underlying CADisplayLink.
+- */
+-- (void)startCaptureWithFrameHandler:(void (^)(CMSampleBufferRef sampleBuffer))frameHandler;
+-
+-/**
+- Stop screen capture and release internal resources (CADisplayLink, IOSurface).
+- Safe to call multiple times.
+- */
++// The caller must not retain or write to the frame.
++- (void)startCaptureWithFrameHandler:(TV315FrameHandler)frameHandler;
+ - (void)endCapture;
+
+ /**
+diff --git a/src/ScreenCapturer.mm b/src/ScreenCapturer.mm
+--- a/src/ScreenCapturer.mm
++++ b/src/ScreenCapturer.mm
+@@ -26,8 +26,7 @@
+ #import <mach/mach.h>
+
+ #import "Control.h"
+-#import "IOKitSPI.h"
+-#import "IOSurfaceSPI.h"
++#import "TV315Surface.h"
+ #import "Logging.h"
+ #import "ScreenCapturer.h"
+
+@@ -49,9 +48,9 @@
+
+ @implementation ScreenCapturer {
+     NSDictionary *mRenderProperties;
+-    IOSurfaceRef mScreenSurface;
++    CVPixelBufferRef mFrame;
+     CADisplayLink *mDisplayLink;
+-    void (^mFrameHandler)(CMSampleBufferRef sampleBuffer);
++    TV315FrameHandler mFrameHandler;
+     NSInteger mMinFps;
+     NSInteger mPreferredFps;
+     NSInteger mMaxFps;
+@@ -95,13 +94,12 @@
+     }
+ #endif
+
+-    // Pixel format for Alpha, Red, Green and Blue
+-    unsigned pixelFormat = 0x42475241; // 'ARGB'
++    const unsigned pixelFormat = kCVPixelFormatType_32BGRA;
+
+     // 1 or 2 bytes per component
+     int bytesPerComponent = sizeof(uint8_t);
+
+-    // 8 bytes per pixel
++    // Four bytes per pixel.
+     int bytesPerElement = bytesPerComponent * 4;
+
+     // Bytes per row (must be aligned)
+@@ -128,7 +126,6 @@
+     TVLog(@"render properties %@", mRenderProperties);
+ #endif
+
+-    mScreenSurface = IOSurfaceCreate((__bridge CFDictionaryRef)mRenderProperties);
+     mDisplayLink = nil;
+     mFrameHandler = NULL;
+     mMinFps = 0;
+@@ -168,30 +165,13 @@
+     CARenderServerRenderDisplay(0, CFSTR("LCD"), dstSurface, 0, 0);
+     return YES; // Assume always changed: dirty detection does not work for simulator
+ #else
+-    CFRunLoopRef runLoop = CFRunLoopGetMain();
+-
+-    static IOSurfaceRef srcSurface;
+-    static IOSurfaceAcceleratorRef accelerator;
+-    static dispatch_once_t onceToken;
+-    dispatch_once(&onceToken, ^{
+-        @autoreleasepool {
+-            srcSurface = IOSurfaceCreate((__bridge CFDictionaryRef)mRenderProperties);
+-            IOSurfaceAcceleratorCreate(kCFAllocatorDefault, nil, &accelerator);
+-
+-            CFRunLoopSourceRef runLoopSource = IOSurfaceAcceleratorGetRunLoopSource(accelerator);
+-            CFRunLoopAddSource(runLoop, runLoopSource, kCFRunLoopDefaultMode);
+-        }
+-    });
+-
+     CFIndex dirtyFrameCount = CARenderServerGetDirtyFrameCount(NULL);
+     if (dirtyFrameCount == sDirtyFrameCount) {
+         return NO; // No change
+     }
+
+-    // Fast ~20ms, sRGB, while the image is GOOD. Recommended.
+-    CARenderServerRenderDisplay(0 /* Main Display */, CFSTR("LCD"), srcSurface, 0, 0);
+-    IOSurfaceAcceleratorTransferSurface(accelerator, srcSurface, dstSurface, NULL, NULL, NULL, NULL);
+-
++    // Render into the buffer that the synchronous CPU reader will lock.
++    CARenderServerRenderDisplay(0, CFSTR("LCD"), dstSurface, 0, 0);
+     sDirtyFrameCount = dirtyFrameCount;
+     return YES;
+ #endif
+@@ -202,7 +182,7 @@
+     __uint64_t beginAt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+ #endif
+
+-    BOOL surfaceChanged = [self renderDisplayToScreenSurface:mScreenSurface];
++    BOOL surfaceChanged = [self renderDisplayToScreenSurface:CVPixelBufferGetIOSurface(mFrame)];
+
+ #if DEBUG
+     __uint64_t endAt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+@@ -263,7 +243,7 @@
+     return mRenderProperties;
+ }
+
+-- (void)startCaptureWithFrameHandler:(void (^)(CMSampleBufferRef _Nonnull))frameHandler {
++- (void)startCaptureWithFrameHandler:(TV315FrameHandler)frameHandler {
+     // Store/replace handler
+     mFrameHandler = [frameHandler copy];
+
+@@ -316,6 +296,9 @@
+             mDisplayLink = nil;
+         }
+         mFrameHandler = nil;
++        if (mFrame) CVPixelBufferRelease(mFrame);
++        mFrame = nullptr;
++        sDirtyFrameCount = 0;
+     };
+
+     if ([NSThread isMainThread]) {
+@@ -396,52 +379,14 @@
+     if (!mFrameHandler)
+         return;
+
+-    // Update the screen contents into our IOSurface
+     if (!tv315CanCapture()) return;
+-    const auto captureStart = tv315BeginCapture();
+-    BOOL displayChanged = [self updateDisplay:link];
+-    tv315EndCapture(captureStart, displayChanged);
+-    if (!displayChanged) {
+-        return; // No change, nothing to do
+-    }
+-
+-    // Wrap IOSurface in a CVPixelBuffer (zero-copy)
+-    CVPixelBufferRef pixelBuffer = NULL;
+-    NSDictionary *attrs = @{(NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{}};
+-    CVReturn cvret = CVPixelBufferCreateWithIOSurface(kCFAllocatorDefault, mScreenSurface,
+-                                                      (__bridge CFDictionaryRef)attrs, &pixelBuffer);
+-    if (cvret != kCVReturnSuccess || !pixelBuffer) {
+-        return;
+-    }
+-
+-    // Create format description from the pixel buffer
+-    CMVideoFormatDescriptionRef formatDesc = NULL;
+-    OSStatus status = CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pixelBuffer, &formatDesc);
+-    if (status != noErr || !formatDesc) {
+-        CVPixelBufferRelease(pixelBuffer);
+-        return;
+-    }
+-
+-    // Build timing from CADisplayLink
+-    int32_t timescale = 1000000000; // 1 ns
+-    CMSampleTimingInfo timing;
+-    timing.duration = CMTimeMakeWithSeconds(link.duration, timescale);
+-    timing.presentationTimeStamp = CMTimeMakeWithSeconds(link.timestamp, timescale);
+-    timing.decodeTimeStamp = kCMTimeInvalid;
+-
+-    CMSampleBufferRef sampleBuffer = NULL;
+-    status = CMSampleBufferCreateForImageBuffer(kCFAllocatorDefault, pixelBuffer, true, NULL, NULL, formatDesc, &timing,
+-                                                &sampleBuffer);
+-
+-    if (status == noErr && sampleBuffer) {
+-        mFrameHandler(sampleBuffer);
+-        CFRelease(sampleBuffer);
+-    }
+-
+-    if (formatDesc)
+-        CFRelease(formatDesc);
+-    if (pixelBuffer)
+-        CVPixelBufferRelease(pixelBuffer);
++    if (!mFrame) {
++        mFrame = tv315CreateFrame((__bridge CFDictionaryRef)mRenderProperties);
++        if (!mFrame) return;
++    }
++    const auto start = tv315BeginCapture();
++    if ([self updateDisplay:link]) mFrameHandler(mFrame, start);
++    else tv315EndCapture(start, false);
+ }
+
+ @end
+diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
+--- a/src/trollvncserver.mm
++++ b/src/trollvncserver.mm
+@@ -1550,7 +1550,7 @@
+ #pragma mark - Display
+
+ static rfbScreenInfoPtr gScreen = NULL;
+-static void (^gFrameHandler)(CMSampleBufferRef) = nil;
++static TV315FrameHandler gFrameHandler = nil;
+
+ static int gWidth = 0;
+ static int gHeight = 0;
+@@ -2281,22 +2281,17 @@
+     rfbReleaseClientIterator(it);
+ }
+
+-static void handleFramebuffer(CMSampleBufferRef sampleBuffer) {
++static void handleFramebuffer(CVPixelBufferRef pb, tv315::Us captureStart) {
+
+ #if DEBUG
+     // Perf: overall start timestamp
+     CFAbsoluteTime __tv_tStart = CFAbsoluteTimeGetCurrent();
+ #endif
+
+-    CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sampleBuffer);
+-    if (!pb) {
+-        TVLogVerbose(@"sampleBuffer has no image buffer (skip)");
+-        return;
+-    }
+-
+     // Busy-drop: if encoders are busy and limit reached, skip this frame (disabled when -Q 0)
+     if (gMaxInflightUpdates > 0 && gInflight.load(std::memory_order_relaxed) >= gMaxInflightUpdates) {
+         // When busy dropping, skip all hashing/dirty work.
++        tv315EndCapture(captureStart, true);
+         tv315::record(tv315::Drop, tv315::now());
+         TVLogVerbose(@"drop frame due to inflight=%d >= limit=%d", gInflight.load(std::memory_order_relaxed),
+                      gMaxInflightUpdates);
+@@ -2307,7 +2302,11 @@
+     CFAbsoluteTime __tv_tLock0 = CFAbsoluteTimeGetCurrent();
+ #endif
+
+-    CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
++    if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
++        [[ScreenCapturer sharedCapturer] forceNextFrameUpdate];
++        return;
++    }
++    tv315EndCapture(captureStart, true);
+
+ #if DEBUG
+     CFAbsoluteTime __tv_tLock1 = CFAbsoluteTimeGetCurrent();
+@@ -2319,6 +2318,11 @@
+     const size_t srcBPR = (size_t)CVPixelBufferGetBytesPerRow(pb);
+     const size_t width = (size_t)CVPixelBufferGetWidth(pb);
+     const size_t height = (size_t)CVPixelBufferGetHeight(pb);
++    if (!base || !width || !height || width > srcBPR / 4) {
++        CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
++        [[ScreenCapturer sharedCapturer] forceNextFrameUpdate];
++        return;
++    }
+
+     // Determine rotation and resize framebuffer if orientation implies new dimensions.
+     int rotQ = (gOrientationSyncEnabled ? gRotationQuad.load(std::memory_order_relaxed) : 0) & 3;
+@@ -4400,8 +4404,8 @@
+         [[ScreenCapturer sharedCapturer] setPreferredFrameRateWithMin:gFpsMin preferred:gFpsPref max:gFpsMax];
+     }
+
+-    gFrameHandler = ^(CMSampleBufferRef _Nonnull sampleBuffer) {
+-        handleFramebuffer(sampleBuffer);
++    gFrameHandler = ^(CVPixelBufferRef frame, unsigned long long started) {
++        handleFramebuffer(frame, started);
+     };
+ }
+
+@@ -4544,7 +4548,7 @@
+     gScreen->frameBuffer = (char *)gFrontBuffer;
+
+     // Desktop name
+-    gScreen->desktopName = strdup([[gDesktopName stringByAppendingString:@" [TV315:avc3]"] UTF8String]);
++    gScreen->desktopName = strdup([[gDesktopName stringByAppendingString:@" [surface1] [TV315:avc3]"] UTF8String]);
+
+     // Server ports
+     gScreen->port = gPort;
+diff --git a/src/TV315Surface.h b/src/TV315Surface.h
+new file mode 100644
+--- /dev/null
++++ b/src/TV315Surface.h
+@@ -0,0 +1,20 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#pragma once
++#import <CoreVideo/CoreVideo.h>
++#import <IOSurface/IOSurface.h>
++
++// One retained buffer per capture session. Preserve the original sRGB surface,
++// dimensions and row stride. No display data is copied here.
++static inline CVPixelBufferRef tv315CreateFrame(CFDictionaryRef props) {
++    IOSurfaceRef surface = IOSurfaceCreate(props);
++    if (!surface) return nullptr;
++    CVPixelBufferRef frame = nullptr;
++    const CVReturn status = CVPixelBufferCreateWithIOSurface(nullptr, surface, nullptr, &frame);
++    const bool valid = status == kCVReturnSuccess && frame &&
++                       CVPixelBufferGetIOSurface(frame) == surface &&
++                       CVPixelBufferGetPixelFormatType(frame) == kCVPixelFormatType_32BGRA;
++    CFRelease(surface);
++    if (valid) return frame;
++    if (frame) CVPixelBufferRelease(frame);
++    return nullptr;
++}
+diff --git a/devkit/test-surface.mm b/devkit/test-surface.mm
+new file mode 100644
+--- /dev/null
++++ b/devkit/test-surface.mm
+@@ -0,0 +1,48 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#import <Foundation/Foundation.h>
++#import "../src/TV315Surface.h"
++#include <cassert>
++#include <cstdio>
++#include <cstring>
++
++static void check(unsigned width, unsigned height) {
++    const auto pitch = IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, width * 4);
++    NSDictionary *props = @{
++        (__bridge NSString *)kIOSurfaceBytesPerElement : @4,
++        (__bridge NSString *)kIOSurfaceWidth : @(width),
++        (__bridge NSString *)kIOSurfaceHeight : @(height),
++        (__bridge NSString *)kIOSurfacePixelFormat : @(kCVPixelFormatType_32BGRA),
++        (__bridge NSString *)kIOSurfaceBytesPerRow : @(pitch),
++        (__bridge NSString *)kIOSurfaceAllocSize : @(pitch * height)
++    };
++    auto frame = tv315CreateFrame((__bridge CFDictionaryRef)props);
++    assert(frame && CVPixelBufferGetWidth(frame) == width && CVPixelBufferGetHeight(frame) == height);
++    auto surface = CVPixelBufferGetIOSurface(frame);
++    assert(surface && CVPixelBufferGetBytesPerRow(frame) == pitch);
++    for (unsigned i = 0; i < 12; ++i) {
++        assert(IOSurfaceLock(surface, IOSurfaceLockOptions(0), nullptr) == 0);
++        auto p = static_cast<uint8_t *>(IOSurfaceGetBaseAddress(surface));
++        assert(p);
++        for (unsigned y = 0; y < height; ++y)
++            for (unsigned x = 0; x < width * 4; ++x)
++                p[y * pitch + x] = uint8_t(y * 7 + x * 13 + i);
++        assert(IOSurfaceUnlock(surface, IOSurfaceLockOptions(0), nullptr) == 0);
++        assert(CVPixelBufferLockBaseAddress(frame, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess);
++        auto q = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddress(frame));
++        assert(q);
++        for (unsigned y = 0; y < height; ++y)
++            for (unsigned x = 0; x < width * 4; ++x)
++                assert(q[y * pitch + x] == uint8_t(y * 7 + x * 13 + i));
++        assert(CVPixelBufferUnlockBaseAddress(frame, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess);
++    }
++    CVPixelBufferRelease(frame);
++}
++
++int main() {
++    @autoreleasepool {
++        check(1246, 2216);
++        check(2216, 1246);
++        check(311, 555);
++    }
++    puts("surface: 36 BGRA frames, same pixels and stride");
++}

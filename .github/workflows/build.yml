@@ -1,4 +1,4 @@
-name: Build TrollVNC 3.15 exact area scaling trial
+name: Build TrollVNC 3.15 single capture surface trial
 on:
   push:
     branches: [codex/timing-315]
@@ -61,6 +61,12 @@ jobs:
             xcrun --sdk macosx clang++ -std=c++20 "$mode" -I"$RUNNER_TEMP" devkit/test-area.cpp -framework Accelerate -o "$RUNNER_TEMP/bench-area"
             "$RUNNER_TEMP/bench-area" bench
           done
+          echo "2181158bf14fe28754cb6408e7bc0aec3d4253b3565094a2ee304829b2d7ffa0  timing-input/TrollVNC-3.15-surface.patch" | shasum -a 256 -c -
+          git apply --check timing-input/TrollVNC-3.15-surface.patch
+          git apply timing-input/TrollVNC-3.15-surface.patch
+          if grep -E 'IOSurfaceAccelerator|CMSampleBuffer' src/ScreenCapturer.mm src/ScreenCapturer.h; then exit 1; fi
+          xcrun --sdk macosx clang++ -std=c++20 -fobjc-arc -Wall -Wextra -Werror -fsanitize=address,undefined devkit/test-surface.mm -framework Foundation -framework IOSurface -framework CoreVideo -framework CoreFoundation -o "$RUNNER_TEMP/test-surface"
+          "$RUNNER_TEMP/test-surface"
           python3 devkit/prepare-timing.py
           echo "7b53972121260e3e1542fc6f74454c129f47a5621d51888295cca1e14572c7a5  lib/libvnc315.a" | shasum -a 256 -c -
           if grep -E 'coolSince|updateThermal|NSProcessInfoThermalState(Serious|Critical)' src/TV315Demand.h src/TV315Timing.h src/trollvncserver.mm; then exit 1; fi
@@ -90,14 +96,15 @@ jobs:
           FINALPACKAGE=1 gmake clean package
       - name: Inspect package
         run: |
-          cp packages/*.tipa TrollVNC-3.15-scale1.tipa
-          shasum -a 256 TrollVNC-3.15-scale1.tipa
+          cp packages/*.tipa TrollVNC-3.15-surface1.tipa
+          shasum -a 256 TrollVNC-3.15-surface1.tipa
           unzip -q packages/*.tipa -d "$RUNNER_TEMP/inspect"
           cd "$RUNNER_TEMP/inspect/Payload/TrollVNC.app"
           test -d TrollVNCPrefs.bundle
           test -d webclients
           LC_ALL=C grep -aqF 'TV315:started:avc3' trollvncserver
           if LC_ALL=C grep -aqF 'TV315:tc1' trollvncserver; then exit 1; fi
+          LC_ALL=C grep -aqF '[surface1] [TV315:avc3]' trollvncserver
           otool -L trollvncserver | grep VideoToolbox
           LC_ALL=C grep -aqF 'TV315:stopped:' trollvncserver
           for bin in TrollVNC trollvncmanager trollvncserver; do
@@ -110,7 +117,7 @@ jobs:
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: TrollVNC-3.15-scale1
-          path: TrollVNC-3.15-scale1.tipa
+          name: TrollVNC-3.15-surface1
+          path: TrollVNC-3.15-surface1.tipa
           if-no-files-found: error
           retention-days: 3
