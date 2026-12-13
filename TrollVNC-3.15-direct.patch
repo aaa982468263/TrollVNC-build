@@ -10,16 +10,44 @@ diff --git a/src/TV315Demand.h b/src/TV315Demand.h
  #include <cstdint>
  #include <cstddef>
  #include <cstring>
-@@ -16,7 +18,7 @@
+@@ -15,19 +17,7 @@
+     uint64_t ticket = 0;
      uint64_t due = 0;
      uint64_t attempt = 0;
-     uint64_t coolSince = 0;
+-    uint64_t coolSince = 0;
 -    unsigned rate = 12;
-+    std::atomic<unsigned> rate{12};
-     void updateThermal(uint64_t now, unsigned target) {
-         if (target <= rate) {
-             rate = target;
-@@ -122,4 +124,54 @@
+-    void updateThermal(uint64_t now, unsigned target) {
+-        if (target <= rate) {
+-            rate = target;
+-            coolSince = 0;
+-        } else if (!coolSince) {
+-            coolSince = now;
+-        } else if (now - coolSince >= 15000000) {
+-            rate = target;
+-            coolSince = 0;
+-        }
+-    }
++    static constexpr unsigned rate = 12;
+     bool start(uint64_t now, uint64_t requested, bool single, bool busy) {
+         ticket = requested;
+         if (!single) return true;
+@@ -48,13 +38,13 @@
+
+ // Opt-in preview only. No catch-up burst, even on a jittery display link.
+ struct FeedWindow {
+-    uint64_t attempts[12]{};
++    uint64_t attempts[CaptureBudget::rate]{};
+     unsigned next = 0;
+     bool allow(uint64_t t, uint32_t outstanding, uint32_t window, bool recovering) {
+         if (outstanding || !window || recovering) return false;
+         if (attempts[next] && t - attempts[next] < 1000000) return false;
+         attempts[next] = t;
+-        next = (next + 1) % 12;
++        next = (next + 1) % CaptureBudget::rate;
+         return true;
+     }
+ };
+@@ -122,4 +112,54 @@
      if (pixels * 4 >= static_cast<uint64_t>(w) * h * 3) return full;
      return r;
  }
@@ -110,28 +138,25 @@ diff --git a/src/TV315Timing.h b/src/TV315Timing.h
  static void clear() {
      feeding.store(false);
      releaseProbe();
-@@ -235,11 +261,16 @@
+@@ -235,9 +261,13 @@
              epoch = now();
              sampleSender(epoch);
              active.store(true);
 -            return "TV315:started:feed1";
-+            return "TV315:started:feed2";
++            return "TV315:started:feed3";
          }
          if (owner != cl) return {};
 +        if (length == 10 && !std::memcmp(cmd + 6, "heat", 4) && active.load()) {
 +            return "TV315:heat:" + std::to_string((int)[NSProcessInfo processInfo].thermalState)
-+                + ":" + std::to_string(captures.rate.load());
++                + ":" + std::to_string(CaptureBudget::rate);
 +        }
          if (length == 10 && !std::memcmp(cmd + 6, "feed", 4)) {
              if (!active.load() || feeding.load() || probe.fd < 0 || !tv315SingleViewer() ||
-+                captures.rate.load() != 12 || [NSProcessInfo processInfo].thermalState >= NSProcessInfoThermalStateSerious ||
                  now() - epoch >= 5000000) return "TV315:unavailable";
-             return "TV315:feed";
-         }
 diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
 --- a/src/trollvncserver.mm
 +++ b/src/trollvncserver.mm
-@@ -1976,6 +1976,8 @@
+@@ -1976,20 +1976,17 @@
      return tv315::viewers.load() == 1 && !gAsyncSwapEnabled && gFullscreenThresholdPercent == 0;
  }
 
@@ -140,13 +165,13 @@ diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
  extern "C" bool tv315CanCapture() {
      // No client pointers cross threads. Preserve custom tiling and multi-viewer behavior.
      const auto now = tv315::now();
-@@ -1984,12 +1986,15 @@
-         const auto state = [NSProcessInfo processInfo].thermalState;
-         tv315::captures.updateThermal(now, state >= NSProcessInfoThermalStateCritical ? 1u :
-                                            state >= NSProcessInfoThermalStateSerious ? 6u : 12u);
-+        if (tv315::captures.rate.load() != 12) tv315::feeding.store(false);
-         checkAt = now + 1000000;
-     }
+-    static uint64_t checkAt = 0;
+-    if (now >= checkAt) {
+-        const auto state = [NSProcessInfo processInfo].thermalState;
+-        tv315::captures.updateThermal(now, state >= NSProcessInfoThermalStateCritical ? 1u :
+-                                           state >= NSProcessInfoThermalStateSerious ? 6u : 12u);
+-        checkAt = now + 1000000;
+-    }
      if (!tv315::captures.start(now, tv315::requested.load(), tv315SingleViewer(),
                                gInflight.load(std::memory_order_relaxed) > 0)) return false;
      tv315::feedFrameEpoch = 0;
@@ -157,7 +182,7 @@ diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
  }
 
  // Track encode life-cycle to provide backpressure via inflight counter
-@@ -2340,11 +2345,14 @@
+@@ -2340,11 +2337,14 @@
      // dimensions differ by a few pixels keep the original pad/crop behavior.
      const bool dirtyDisabled = gFullscreenThresholdPercent == 0;
      static int sLastRotQ = -1;
@@ -175,7 +200,7 @@ diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
                         abs((int)height - (int)aligned.height) > cNoScalePadThresholdPx;
      vImage_Buffer pixels = src;
      uint64_t scaleTime = 0, turnTime = 0;
-@@ -2356,8 +2364,9 @@
+@@ -2356,8 +2356,9 @@
                  small = tv315::beforeTurn(dst, rotQ, gRotateScratch);
              }
              const auto start = tv315::now();
@@ -187,7 +212,7 @@ diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
                  return false;
              scaleTime = tv315::now() - start;
              tv315::interval(tv315::Resize, start, start + scaleTime);
-@@ -2405,6 +2414,27 @@
+@@ -2405,6 +2406,27 @@
      TVLogVerbose(@"unlock pixel buffer took %.3f ms", __tv_msUnlock);
  #endif
 
@@ -215,7 +240,7 @@ diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
      // If rotation just changed, force a full-screen update and reset dirty state
      // to avoid mixing hashes/pending dirties from the previous orientation.
      if (rotationChanged) {
-@@ -4639,6 +4669,8 @@
+@@ -4639,6 +4661,8 @@
          setupAlphaCursor(gScreen, 0);
          TVLog(@"Cursor: XCursor + alpha mode=2 enabled");
      } else {
@@ -358,11 +383,36 @@ diff --git a/devkit/test-demand.cpp b/devkit/test-demand.cpp
      tv315::FeedWindow feed;
      assert(!feed.allow(1000, 1, 65535, false));
      assert(!feed.allow(1000, 0, 0, false));
-@@ -133,5 +245,5 @@
+@@ -97,23 +209,7 @@
+         assert(jitter.start(30000000, 1000, true, false));
+         assert(!jitter.start(30016000, 1001, true, false));
+     }
+-    tv315::CaptureBudget hot;
+-    for (unsigned rate : {12u, 6u, 1u}) {
+-        hot.updateThermal(1, rate);
+-        assert(hot.rate == rate);
+-        int trials = 0;
+-        tv315::CaptureBudget window;
+-        window.updateThermal(1, rate);
+-        for (unsigned i = 0; i < 600; ++i) {
+-            if (window.start(1 + i * 1000000ULL / 60, i + 1, true, false)) ++trials;
+-        }
+-        assert(trials == static_cast<int>(rate) * 10);
+-    }
+-    hot.updateThermal(1000000, 12);
+-    hot.updateThermal(15000000, 12);
+-    assert(hot.rate == 1);
+-    hot.updateThermal(16000000, 12);
+-    assert(hot.rate == 12);
++    static_assert(tv315::CaptureBudget::rate == 12);
+     std::mt19937 rng(315);
+     for (int width : {1, 63, 64, 65, 554, 1104, 2208}) {
+         const int height = width * 9 / 16 + 1;
+@@ -133,5 +229,5 @@
          const auto r = tv315::changedArea(a.data(), b.data(), width, height);
          assert(!r.left && !r.top && r.right == width && r.bottom == height);
      }
 -    std::puts("demand2: capture gate and changed bounds passed");
 -}
-+    std::puts("feed2: capture gate and changed bounds passed");
++    std::puts("feed3: capture gate and changed bounds passed");
 +}

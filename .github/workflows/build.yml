@@ -45,9 +45,10 @@ jobs:
           echo "871f1207ff28eaa9be8797b922761e2fa71994f27c89c01f7a9f37b74bb4224f  timing-input/TrollVNC-3.15-feed.patch" | shasum -a 256 -c -
           git apply --check timing-input/TrollVNC-3.15-feed.patch
           git apply timing-input/TrollVNC-3.15-feed.patch
-          echo "ed0833d588e15f4a826df34b3806103748ea39cd97ea3520d3563ebf072aed7a  timing-input/TrollVNC-3.15-direct.patch" | shasum -a 256 -c -
+          echo "8da77e1b0aea594ae46583db6259d89094936cba20026b4c049d48795117cb82  timing-input/TrollVNC-3.15-direct.patch" | shasum -a 256 -c -
           git apply --check timing-input/TrollVNC-3.15-direct.patch
           git apply timing-input/TrollVNC-3.15-direct.patch
+          if grep -E 'coolSince|updateThermal|NSProcessInfoThermalState(Serious|Critical)' src/TV315Demand.h src/TV315Timing.h src/trollvncserver.mm; then exit 1; fi
           xcrun --sdk macosx clang++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined devkit/test-demand.cpp -framework Accelerate -o "$RUNNER_TEMP/test-demand"
           "$RUNNER_TEMP/test-demand"
           xcrun --sdk macosx clang++ -std=c++20 -O3 devkit/test-demand.cpp -framework Accelerate -o "$RUNNER_TEMP/bench-preview"
@@ -72,13 +73,13 @@ jobs:
           FINALPACKAGE=1 gmake clean package
       - name: Inspect package
         run: |
-          cp packages/*.tipa TrollVNC-3.15-feed2.tipa
-          shasum -a 256 TrollVNC-3.15-feed2.tipa
+          cp packages/*.tipa TrollVNC-3.15-feed3.tipa
+          shasum -a 256 TrollVNC-3.15-feed3.tipa
           unzip -q packages/*.tipa -d "$RUNNER_TEMP/inspect"
           cd "$RUNNER_TEMP/inspect/Payload/TrollVNC.app"
           test -d TrollVNCPrefs.bundle
           test -d webclients
-          LC_ALL=C grep -aqF 'TV315:started:feed2' trollvncserver
+          LC_ALL=C grep -aqF 'TV315:started:feed3' trollvncserver
           LC_ALL=C grep -aqF 'TV315:stopped:' trollvncserver
           for bin in TrollVNC trollvncmanager trollvncserver; do
             file "$bin"
@@ -90,7 +91,7 @@ jobs:
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: TrollVNC-3.15-feed2
-          path: TrollVNC-3.15-feed2.tipa
+          name: TrollVNC-3.15-feed3
+          path: TrollVNC-3.15-feed3.tipa
           if-no-files-found: error
           retention-days: 3
