@@ -45,11 +45,13 @@ jobs:
           echo "871f1207ff28eaa9be8797b922761e2fa71994f27c89c01f7a9f37b74bb4224f  timing-input/TrollVNC-3.15-feed.patch" | shasum -a 256 -c -
           git apply --check timing-input/TrollVNC-3.15-feed.patch
           git apply timing-input/TrollVNC-3.15-feed.patch
-          echo "5c0183a394be0c83f49b7560a7578b0f754ff1ac3a98c0dd94e8eb195856feb9  timing-input/TrollVNC-3.15-direct.patch" | shasum -a 256 -c -
+          echo "ed0833d588e15f4a826df34b3806103748ea39cd97ea3520d3563ebf072aed7a  timing-input/TrollVNC-3.15-direct.patch" | shasum -a 256 -c -
           git apply --check timing-input/TrollVNC-3.15-direct.patch
           git apply timing-input/TrollVNC-3.15-direct.patch
           xcrun --sdk macosx clang++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined devkit/test-demand.cpp -framework Accelerate -o "$RUNNER_TEMP/test-demand"
           "$RUNNER_TEMP/test-demand"
+          xcrun --sdk macosx clang++ -std=c++20 -O3 devkit/test-demand.cpp -framework Accelerate -o "$RUNNER_TEMP/bench-preview"
+          PREVIEW_BENCH=1 "$RUNNER_TEMP/bench-preview"
       - name: Prepare build tools
         run: |
           xcodebuild -version

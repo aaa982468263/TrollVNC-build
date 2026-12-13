@@ -1,7 +1,16 @@
 diff --git a/src/TV315Demand.h b/src/TV315Demand.h
 --- a/src/TV315Demand.h
 +++ b/src/TV315Demand.h
-@@ -16,7 +16,7 @@
+@@ -2,6 +2,8 @@
+ #pragma once
+ #include <Accelerate/Accelerate.h>
+ #include <atomic>
++#include <algorithm>
++#include <vector>
+ #include <cstdint>
+ #include <cstddef>
+ #include <cstring>
+@@ -16,7 +18,7 @@
      uint64_t due = 0;
      uint64_t attempt = 0;
      uint64_t coolSince = 0;
@@ -10,10 +19,50 @@ diff --git a/src/TV315Demand.h b/src/TV315Demand.h
      void updateThermal(uint64_t now, unsigned target) {
          if (target <= rate) {
              rate = target;
-@@ -122,4 +122,14 @@
+@@ -122,4 +124,54 @@
      if (pixels * 4 >= static_cast<uint64_t>(w) * h * 3) return full;
      return r;
  }
++// Average the exact source area for each output pixel, including fractional
++// edge pixels. Keep just one row of vertical sums. Clang widens BGRA together.
++static inline bool areaScale(const vImage_Buffer &src, const vImage_Buffer &dst) {
++    using Pixel = uint8_t __attribute__((ext_vector_type(4)));
++    using Sum = uint32_t __attribute__((ext_vector_type(4)));
++    if (!dst.width || !dst.height || dst.width > src.width || dst.height > src.height ||
++        src.width > 8192 || src.height > 8192 || src.width * src.height > UINT32_MAX / 256)
++        return false;
++    const int w = (int)src.width, h = (int)src.height;
++    const int dw = (int)dst.width, dh = (int)dst.height;
++    const uint32_t area = w * h;
++    static thread_local std::vector<Sum> row;
++    row.resize(w);
++    // Boundaries in units of 1/out of a source pixel. Weights sum to in.
++    auto span = [](int index, int in, int out, auto add) {
++        const int first = index * in, end = first + in;
++        for (int i = first / out; i * out < end; ++i)
++            add(i, uint32_t(std::min(end, (i+1)*out) - std::max(i*out, first)));
++    };
++    for (int y = 0; y < dh; ++y) {
++        std::fill(row.begin(), row.end(), Sum{});
++        span(y, h, dh, [&](int sy, uint32_t weight) {
++            const auto *p = static_cast<const uint8_t *>(src.data) + sy * src.rowBytes;
++            for (int x = 0; x < w; ++x) {
++                Pixel pixel;
++                std::memcpy(&pixel, p + 4*x, 4);
++                row[x] += __builtin_convertvector(pixel, Sum) * weight;
++            }
++        });
++        auto *p = static_cast<uint8_t *>(dst.data) + y * dst.rowBytes;
++        for (int x = 0; x < dw; ++x) {
++            Sum sum{};
++            span(x, w, dw, [&](int sx, uint32_t weight) { sum += row[sx] * weight; });
++            const Pixel value = __builtin_convertvector((sum + area/2) / area, Pixel);
++            std::memcpy(p + 4*x, &value, 4);
++        }
++    }
++    return true;
++}
++
 +// LibVNCServer keeps update regions in the original (possibly odd) dimensions.
 +// A half-size preview is tightly packed, as is a 32-bit scaled RFB screen.
 +static inline Area updatePreview(const vImage_Buffer &small, void *out, int w, int h) {
@@ -126,7 +175,19 @@ diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
                         abs((int)height - (int)aligned.height) > cNoScalePadThresholdPx;
      vImage_Buffer pixels = src;
      uint64_t scaleTime = 0, turnTime = 0;
-@@ -2405,6 +2413,27 @@
+@@ -2356,8 +2364,9 @@
+                 small = tv315::beforeTurn(dst, rotQ, gRotateScratch);
+             }
+             const auto start = tv315::now();
+-            if (ensureScaleTemp(src, small, kvImageHighQualityResampling) ||
+-                vImageScale_ARGB8888(&src, &small, gScaleTemp, kvImageHighQualityResampling))
++            if (direct ? !tv315::areaScale(src, small) :
++                (ensureScaleTemp(src, small, kvImageHighQualityResampling) ||
++                 vImageScale_ARGB8888(&src, &small, gScaleTemp, kvImageHighQualityResampling)))
+                 return false;
+             scaleTime = tv315::now() - start;
+             tv315::interval(tv315::Resize, start, start + scaleTime);
+@@ -2405,6 +2414,27 @@
      TVLogVerbose(@"unlock pixel buffer took %.3f ms", __tv_msUnlock);
  #endif
 
@@ -154,13 +215,79 @@ diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
      // If rotation just changed, force a full-screen update and reset dirty state
      // to avoid mixing hashes/pending dirties from the previous orientation.
      if (rotationChanged) {
+@@ -4639,6 +4669,8 @@
+         setupAlphaCursor(gScreen, 0);
+         TVLog(@"Cursor: XCursor + alpha mode=2 enabled");
+     } else {
++        // Avoid compositing the library's default cursor from a stale full-size frame.
++        gScreen->cursor = nullptr;
+         TVLog(@"Cursor: disabled (default; enable with -U on)");
+     }
+ }
 diff --git a/devkit/test-demand.cpp b/devkit/test-demand.cpp
 --- a/devkit/test-demand.cpp
 +++ b/devkit/test-demand.cpp
-@@ -39,11 +39,71 @@
+@@ -1,6 +1,8 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ #include "../src/TV315Demand.h"
+ #include <cassert>
++#include <chrono>
++#include <cstdlib>
+ #include <cstdio>
+ #include <random>
+ #include <vector>
+@@ -39,11 +41,121 @@
      assert(mean < 1.0 && tail < 0.01);
  }
 
++// Optimized host timing only. Keep a checksum so neither resize is elided.
++static void benchPreview() {
++    constexpr size_t h=2216,w=1246,sw=311,sh=554;
++    std::vector<uint32_t> src(1248*h), mid(w*h/4), out(sw*sh);
++    std::mt19937 rng(315);
++    for (auto &p : src) p = rng()|0xff000000;
++    vImage_Buffer a{src.data(),h,w,1248*4}, b{mid.data(),h/2,w/2,w*2}, c{out.data(),sh,sw,sw*4};
++    using Clock = std::chrono::steady_clock;
++    double total[2]{};
++    uint32_t check = 0;
++    for (unsigned i=0; i<22; ++i) {
++        for (unsigned j=0; j<2; ++j) {
++            const auto k=(i+j)%2;
++            auto start=Clock::now();
++            if (k) assert(tv315::areaScale(a,c));
++            else assert(!vImageScale_ARGB8888(&a,&b,nullptr,kvImageHighQualityResampling));
++            if (i>=2) total[k]+=std::chrono::duration<double,std::micro>(Clock::now()-start).count();
++            check ^= (k?out:mid)[i*151];
++        }
++    }
++    std::printf("host mean us primary-only %.1f direct %.1f check %u\n",total[0]/20,total[1]/20,check);
++}
++
++// Verify fractional coverage, padding and all channels against an independent
++// per-subpixel reference on small non-integer downsample ratios.
++static void fractionalCoverage() {
++    for (int w : {17, 19, 20, 21}) {
++        constexpr int dw = 5, dh = 3, h = 13;
++        std::vector<uint32_t> src((w+2)*h), dst((dw+1)*dh, 42);
++        for (int i = 0; i < (w+2)*h; ++i) src[i] = uint32_t(i) * 2654435761u;
++        vImage_Buffer a{src.data(), h, size_t(w), size_t(w+2)*4}, b{dst.data(), dh, dw, (dw+1)*4};
++        assert(tv315::areaScale(a,b));
++        for (int y = 0; y < dh; ++y) {
++            assert(dst[(y+1)*(dw+1)-1] == 42);
++            for (int x = 0; x < dw; ++x) {
++                for (int shift : {0,8,16,24}) {
++                    unsigned sum = 0;
++                    for (int v = y*h; v < (y+1)*h; ++v)
++                        for (int u = x*w; u < (x+1)*w; ++u)
++                            sum += (src[(v/dh)*(w+2)+u/dw] >> shift) & 255;
++                    const auto got = (dst[y*(dw+1)+x] >> shift) & 255;
++                    assert(got == (sum+w*h/2)/(w*h));
++                }
++            }
++        }
++    }
++}
++
 +// Known 1-pixel strokes at final resolution. The reference has integer 4:1
 +// geometry so the two 2:1 stages and the single 4:1 stage have identical phase.
 +// The 2x2 mean models the connection step, without the encoder or network.
@@ -180,7 +307,7 @@ diff --git a/devkit/test-demand.cpp b/devkit/test-demand.cpp
 +            src[y*w*4+x] = ink(x/4,y/4) ? 0xffffffff : 0xff000000;
 +    vImage_Buffer a{src.data(),h*4,w*4,w*16}, b{mid.data(),h*2,w*2,w*8}, c{out.data(),h,w,w*4};
 +    assert(!vImageScale_ARGB8888(&a,&b,nullptr,kvImageHighQualityResampling));
-+    assert(!vImageScale_ARGB8888(&a,&c,nullptr,kvImageHighQualityResampling));
++    assert(tv315::areaScale(a,c));
 +    int lost[2]{};
 +    double error[2]{};
 +    for (int y = 0; y < h; ++y) {
@@ -200,6 +327,8 @@ diff --git a/devkit/test-demand.cpp b/devkit/test-demand.cpp
 +}
 +
  int main() {
++    fractionalCoverage();
++    if (std::getenv("PREVIEW_BENCH")) benchPreview();
 +    compareStrokes();
      compareTurns(1, 1104, 621);
      compareTurns(3, 1104, 621);
@@ -229,10 +358,11 @@ diff --git a/devkit/test-demand.cpp b/devkit/test-demand.cpp
      tv315::FeedWindow feed;
      assert(!feed.allow(1000, 1, 65535, false));
      assert(!feed.allow(1000, 0, 0, false));
-@@ -133,5 +193,5 @@
+@@ -133,5 +245,5 @@
          const auto r = tv315::changedArea(a.data(), b.data(), width, height);
          assert(!r.left && !r.top && r.right == width && r.bottom == height);
      }
 -    std::puts("demand2: capture gate and changed bounds passed");
+-}
 +    std::puts("feed2: capture gate and changed bounds passed");
- }
++}
