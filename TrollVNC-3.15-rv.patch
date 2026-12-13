@@ -1,0 +1,147 @@
+diff --git a/src/TV315Service.h b/src/TV315Service.h
+new file mode 100644
+--- /dev/null
++++ b/src/TV315Service.h
+@@ -0,0 +1,40 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#pragma once
++#include <sys/socket.h>
++
++namespace tv315 {
++// One diagnostic AVC connection, under the existing stats lock.
++struct PreviewService {
++    bool changed = false;
++
++    static int read(int fd) {
++        int value = -1;
++        socklen_t size = sizeof(value);
++        if (fd < 0 || getsockopt(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &value, &size) ||
++            size != sizeof(value)) return -1;
++        return value;
++    }
++
++    bool set(int fd, bool enable) {
++        // Leave inherited non-default service types alone.
++        const int expected = changed ? NET_SERVICE_TYPE_RV : NET_SERVICE_TYPE_BE;
++        if (read(fd) != expected) return false;
++        if (enable == changed) return true;
++        const int next = enable ? NET_SERVICE_TYPE_RV : NET_SERVICE_TYPE_BE;
++        if (setsockopt(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &next, sizeof(next))) return false;
++        if (read(fd) == next) {
++            changed = enable;
++            return true;
++        }
++        changed = true;
++        restore(fd);
++        return false;
++    }
++
++    void restore(int fd) {
++        const int normal = NET_SERVICE_TYPE_BE;
++        if (changed && !setsockopt(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &normal, sizeof(normal)))
++            changed = false;
++    }
++};
++} // namespace tv315
+diff --git a/src/TV315Timing.h b/src/TV315Timing.h
+--- a/src/TV315Timing.h
++++ b/src/TV315Timing.h
+@@ -8,6 +8,7 @@
+ #include <mutex>
+ #include <memory>
+ #include "TV315Encoder.h"
++#include "TV315Service.h"
+ #include <string>
+ #include <jpeg/turbojpeg.h>
+ #include <rfb/rfb.h>
+@@ -43,12 +44,14 @@
+     Us recovery, zeroWindow, gapUs, pendingUs, requestNo;
+ };
+ struct Probe {
++    PreviewService service;
+     int fd = -1;
+     Us last = 0, retrans = 0, requests = 0, afterUpdate = 0;
+     bool baseline = false;
+ };
+ static Probe probe;
+ static void releaseProbe() {
++    probe.service.restore(probe.fd);
+     if (probe.fd >= 0) close(probe.fd);
+     probe = Probe{};
+ }
+@@ -93,6 +96,7 @@
+ static std::shared_ptr<Encoder> video;
+ static bool videoReady = false; // guarded, like owner
+ static void endPreview() {
++    probe.service.restore(probe.fd);
+     feeding.store(false);
+     videoReady = false;
+     video.reset();
+@@ -312,6 +316,17 @@
+             return "TV315:started:avc3";
+         }
+         if (owner != cl) return {};
++        if (length == 9 && cmd[6] == 't' && cmd[7] == 'c' && active.load()) {
++            if (cmd[8] == '?') {
++                const int type = PreviewService::read(probe.fd);
++                if (type == NET_SERVICE_TYPE_BE) return "TV315:tc0";
++                if (type == NET_SERVICE_TYPE_RV) return "TV315:tc1";
++            } else if ((cmd[8] == '0' || cmd[8] == '1') && video && feeding.load() &&
++                       probe.service.set(probe.fd, cmd[8] == '1')) {
++                return cmd[8] == '1' ? "TV315:tc1" : "TV315:tc0";
++            }
++            return "TV315:unavailable";
++        }
+         if (length == 10 && !std::memcmp(cmd + 6, "heat", 4) && active.load()) {
+             return "TV315:heat:" + std::to_string((int)[NSProcessInfo processInfo].thermalState)
+                 + ":" + std::to_string(linkedRate ? linkedRate : defaultRate);
+diff --git a/devkit/test-rv.cpp b/devkit/test-rv.cpp
+new file mode 100644
+--- /dev/null
++++ b/devkit/test-rv.cpp
+@@ -0,0 +1,45 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include "../src/TV315Service.h"
++#include <cassert>
++#include <cstdio>
++#include <netinet/in.h>
++#include <unistd.h>
++
++int main() {
++    using tv315::PreviewService;
++    PreviewService mode;
++    assert(!mode.set(-1, true));
++    const int listener = socket(AF_INET, SOCK_STREAM, 0);
++    sockaddr_in address{};
++    address.sin_len = sizeof(address);
++    address.sin_family = AF_INET;
++    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++    auto sa = reinterpret_cast<sockaddr *>(&address);
++    socklen_t size = sizeof(address);
++    assert(listener >= 0 && !bind(listener, sa, size) && !listen(listener, 1));
++    assert(!getsockname(listener, sa, &size));
++    const int peer = socket(AF_INET, SOCK_STREAM, 0);
++    assert(peer >= 0 && !connect(peer, sa, size));
++    const int client = accept(listener, nullptr, nullptr);
++    const int fd = dup(client);
++    assert(client >= 0 && fd >= 0);
++    assert(mode.set(fd, false));
++    assert(mode.set(fd, true) && mode.set(fd, true));
++    assert(mode.read(client) == NET_SERVICE_TYPE_RV);
++    assert(mode.read(peer) == NET_SERVICE_TYPE_BE);
++    assert(mode.read(listener) == NET_SERVICE_TYPE_BE);
++    assert(mode.set(fd, false) && mode.read(client) == NET_SERVICE_TYPE_BE);
++    assert(mode.set(fd, true));
++    mode.restore(fd);
++    assert(mode.read(client) == NET_SERVICE_TYPE_BE);
++    const int other = NET_SERVICE_TYPE_AV;
++    assert(!setsockopt(client, SOL_SOCKET, SO_NET_SERVICE_TYPE, &other, sizeof(other)));
++    assert(!mode.set(fd, true));
++    mode.restore(fd);
++    assert(mode.read(client) == other);
++    close(fd);
++    close(client);
++    close(peer);
++    close(listener);
++    std::puts("RV socket selection, isolation, readback and restore passed");
++}
