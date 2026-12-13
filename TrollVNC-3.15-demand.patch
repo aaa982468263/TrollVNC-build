@@ -2,7 +2,7 @@ diff --git a/src/TV315Demand.h b/src/TV315Demand.h
 new file mode 100644
 --- /dev/null
 +++ b/src/TV315Demand.h
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,93 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +#pragma once
 +#include <cstdint>
@@ -15,7 +15,7 @@ new file mode 100644
 +struct CaptureBudget {
 +    uint64_t done = 0;
 +    uint64_t ticket = 0;
-+    uint64_t last = 0;
++    uint64_t due = 0;
 +    uint64_t attempt = 0;
 +    uint64_t coolSince = 0;
 +    unsigned rate = 12;
@@ -33,18 +33,17 @@ new file mode 100644
 +    bool start(uint64_t now, uint64_t requested, bool single, bool busy) {
 +        ticket = requested;
 +        if (!single) return true;
-+        if (busy || (last && requested == done && now - last < 250000)) return false;
-+        // Fixed slots keep a 60 Hz display link from rounding 12 fps down to 10.
-+        // Never replay unused slots after a stall or a change in thermal state.
-+        if (attempt && (now - attempt < 750000 / rate ||
-+                        now * rate / 1000000 == attempt * rate / 1000000)) return false;
++        if (busy || (attempt && requested == done && now - attempt < 250000)) return false;
++        // Anchor deadlines to actual callbacks. A little jitter around an
++        // arbitrary clock boundary must not halve a native 12 Hz stream.
++        const uint64_t step = 1000000 / rate;
++        if (now < due || (attempt && now - attempt < step / 2)) return false;
++        if (!due || now - due >= step) due = now + step - 12000;
++        else due += step;
 +        attempt = now;
 +        return true;
 +    }
-+    void published(uint64_t now) {
-+        last = now;
-+        done = ticket;
-+    }
++    void published() { done = ticket; }
 +};
 +
 +struct Area {
@@ -101,7 +100,7 @@ diff --git a/devkit/test-demand.cpp b/devkit/test-demand.cpp
 new file mode 100644
 --- /dev/null
 +++ b/devkit/test-demand.cpp
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,79 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +#include "../src/TV315Demand.h"
 +#include <cassert>
@@ -114,12 +113,12 @@ new file mode 100644
 +    uint64_t serial = 1;
 +    assert(budget.start(1, serial, true, false));
 +    ++serial;  // a request arrives during rendering
-+    budget.published(5);
++    budget.published();
 +    assert(!budget.start(6, serial, true, true));
 +    assert(!budget.start(7, serial, true, false));
 +    assert(budget.start(84000, serial, true, false));
 +    assert(budget.start(168000, serial, true, false));  // no changed pixels yet
-+    budget.published(168009);
++    budget.published();
 +    assert(!budget.start(303000, serial, true, false));
 +    assert(budget.start(418009, serial, true, false)); // bounded stale-frame fallback
 +    assert(budget.start(418010, serial, false, true));   // other modes bypass
@@ -129,9 +128,20 @@ new file mode 100644
 +        const uint64_t now = 1 + i * 1000000ULL / 60;
 +        if (!sim.start(now, 1 + i / 5, true, false)) continue;
 +        ++captures;
-+        sim.published(now);
++        sim.published();
 +    }
 +    assert(captures == 120);
++    for (unsigned hz : {12u, 15u, 30u, 60u}) {
++        tv315::CaptureBudget jitter;
++        int allowed = 0;
++        for (unsigned i = 0; i < 10 * hz; ++i) {
++            const uint64_t t = 10000000 + i * 1000000ULL / hz;
++            if (jitter.start(i % 2 ? t - 4000 : t + 4000, i + 1, true, false)) ++allowed;
++        }
++        assert(allowed == 120);
++        assert(jitter.start(30000000, 1000, true, false));
++        assert(!jitter.start(30016000, 1001, true, false));
++    }
 +    tv315::CaptureBudget hot;
 +    for (unsigned rate : {12u, 6u, 1u}) {
 +        hot.updateThermal(1, rate);
@@ -278,7 +288,7 @@ diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
  #endif
          }
 
-+        tv315::captures.published(tv315::now());
++        tv315::captures.published();
          // Skip dirty detection for this frame after rotation; return early
          sLastRotQ = rotQ;
 
@@ -296,7 +306,7 @@ diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
 +                swapBuffers();
 +                rfbMarkRectAsModified(gScreen, rect.left, rect.top, rect.right, rect.bottom);
 +                sLastRotQ = rotQ;
-+                tv315::captures.published(tv315::now());
++                tv315::captures.published();
 +            }
 +            // If every pixel is identical, leave demand armed for the next change.
              unlockAllClientsBlocking();

@@ -39,7 +39,7 @@ jobs:
           echo "4f106a379b3485ec4c1317c009b56264e2c023d29529447380f8b9554c314e7a  lib/libvnc315.a" | shasum -a 256 -c -
       - name: Apply the capture budget and verify changed regions
         run: |
-          echo "513d5bebed21bfa01d9787adf3cef2457dc7f4ea8e0e6e1f47a75d0447e0b00b  timing-input/TrollVNC-3.15-demand.patch" | shasum -a 256 -c -
+          echo "eff74c5a318d028acde53296c7c58d00ecc594f599552c59ac3a90f1f11a27f2  timing-input/TrollVNC-3.15-demand.patch" | shasum -a 256 -c -
           git apply --check timing-input/TrollVNC-3.15-demand.patch
           git apply timing-input/TrollVNC-3.15-demand.patch
           xcrun --sdk macosx clang++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined devkit/test-demand.cpp -o "$RUNNER_TEMP/test-demand"
