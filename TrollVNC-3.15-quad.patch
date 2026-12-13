@@ -1,0 +1,80 @@
+diff --git a/src/TV315Demand.h b/src/TV315Demand.h
+--- a/src/TV315Demand.h
++++ b/src/TV315Demand.h
+@@ -157,6 +157,8 @@
+ static inline bool areaScale(const vImage_Buffer &src, const vImage_Buffer &dst) {
+     using Pixel = uint8_t __attribute__((ext_vector_type(4)));
+     using Sum = uint32_t __attribute__((ext_vector_type(4)));
++    using Pixels = uint8_t __attribute__((ext_vector_type(16)));
++    using Sums = uint32_t __attribute__((ext_vector_type(16)));
+     if (!dst.width || !dst.height || dst.width > src.width || dst.height > src.height ||
+         src.width > 8192 || src.height > 8192 || src.width * src.height > UINT32_MAX / 256)
+         return false;
+@@ -172,15 +174,27 @@
+             Sum sum{};
+             uint32_t left = w;
+             for (uint32_t x = 0; x < w; ++x) {
+-                auto read = [&](uint32_t j) {
+-                    Pixel px;
+-                    std::memcpy(&px, in + j * src.rowBytes + 4 * x, 4);
+-                    return __builtin_convertvector(px, Sum);
++                auto vertical = [&](auto px, auto mid) __attribute__((always_inline)) {
++                    using V = decltype(mid);
++                    auto read = [&](uint32_t j) {
++                        std::memcpy(&px, in + j * src.rowBytes + 4 * x, sizeof(px));
++                        return __builtin_convertvector(px, V);
++                    };
++                    for (uint32_t j = 1; j < steps; ++j) mid += read(j);
++                    V v = read(0) * a;
++                    if (steps) v += mid * dh + read(steps) * b;
++                    return v;
+                 };
+-                Sum mid{};
+-                for (uint32_t j = 1; j < steps; ++j) mid += read(j);
+-                Sum column = read(0) * a;
+-                if (steps) column += mid * dh + read(steps) * b;
++                Sum column;
++                // One BGRA load per row. Only the fourth column may straddle
++                // the output boundary. The remaining coverage guarantees all four fit.
++                if (left > 3 * dw) {
++                    const auto v = vertical(Pixels{}, Sums{});
++                    sum += (v.s0123 + v.s4567 + v.s89ab) * dw;
++                    column = v.scdef;
++                    x += 3;
++                    left -= 3 * dw;
++                } else column = vertical(Pixel{}, Sum{});
+                 if (left > dw) {
+                     sum += column * dw;
+                     left -= dw;
+diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
+--- a/src/trollvncserver.mm
++++ b/src/trollvncserver.mm
+@@ -4548,7 +4548,7 @@
+     gScreen->frameBuffer = (char *)gFrontBuffer;
+
+     // Desktop name
+-    gScreen->desktopName = strdup([[gDesktopName stringByAppendingString:@" [surface1] [TV315:avc3]"] UTF8String]);
++    gScreen->desktopName = strdup([[gDesktopName stringByAppendingString:@" [quad1] [TV315:avc3]"] UTF8String]);
+
+     // Server ports
+     gScreen->port = gPort;
+diff --git a/devkit/test-area.cpp b/devkit/test-area.cpp
+--- a/devkit/test-area.cpp
++++ b/devkit/test-area.cpp
+@@ -42,10 +42,16 @@
+                 for (unsigned dw = 1; dw <= w; ++dw)
+                     for (unsigned dh = 1; dh <= h; ++dh)
+                         compare(w, h, dw, dh, false);
++        for (unsigned width = 10; width <= 39; ++width)
++            for (unsigned dw = 1; dw <= width; ++dw)
++                compare(width, 27, dw, 7, false);
++        compare(8192, 11, 2047, 3, false);
++        compare(8191, 19, 2048, 4, false);
+         compare(31, 32, 8, 7, false);
+         compare(64, 59, 1, 1, false);
+         compare(63, 61, 60, 11, false);
+     }
++    compare(1248, 2224, 312, 556, bench);
+     compare(1246, 2216, 311, 554, bench);
+     compare(1242, 2208, 310, 552, bench);
+     compare(1242, 2206, 311, 552, bench);
