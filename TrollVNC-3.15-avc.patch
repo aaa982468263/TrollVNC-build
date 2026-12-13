@@ -1,0 +1,469 @@
+diff --git a/Makefile b/Makefile
+--- a/Makefile
++++ b/Makefile
+@@ -76,6 +76,7 @@
+ trollvncserver_FRAMEWORKS += CoreGraphics
+ trollvncserver_FRAMEWORKS += CoreMedia
+ trollvncserver_FRAMEWORKS += CoreVideo
++trollvncserver_FRAMEWORKS += VideoToolbox
+ trollvncserver_FRAMEWORKS += Foundation
+ trollvncserver_FRAMEWORKS += IOKit
+ trollvncserver_FRAMEWORKS += IOSurface
+diff --git a/devkit/prepare-timing.py b/devkit/prepare-timing.py
+--- a/devkit/prepare-timing.py
++++ b/devkit/prepare-timing.py
+@@ -8,6 +8,7 @@
+ # Undefined references in main.o, rfbserver.o and tight.o in this exact archive.
+ # Equal length names keep all object offsets and the archive definition index intact.
+ CALLS = (
++    (112725, b"_rfbSendFramebufferUpdate", b"_p15SendFramebufferUpdate"),
+     (112751, b"_rfbScaledScreenUpdate", b"_p15ScaledScreenUpdate"),
+     (181822, b"_rfbWriteExact", b"_p15WriteExact"),
+     (265220, b"_tjCompress", b"_p5Compress"),
+diff --git a/src/TV315Timing.h b/src/TV315Timing.h
+--- a/src/TV315Timing.h
++++ b/src/TV315Timing.h
+@@ -6,6 +6,8 @@
+ #include <cstddef>
+ #include <cstring>
+ #include <mutex>
++#include <memory>
++#include "TV315Encoder.h"
+ #include <string>
+ #include <jpeg/turbojpeg.h>
+ #include <rfb/rfb.h>
+@@ -13,6 +15,7 @@
+ #include <rfb/rfbregion.h>
+ }
+ static bool tv315SingleViewer();
++static bool tv315VideoViewer();
+
+ namespace tv315 {
+ using Us = unsigned long long;
+@@ -22,10 +25,10 @@
+ }
+
+ enum Stage { Request, RequestWait, Capture, Unchanged, Rotate, Resize, Lock, Mark,
+-             ClientScale, Jpeg, Write, Update, Drop, StageCount };
++             ClientScale, Jpeg, Write, Update, Drop, Avc, StageCount };
+ static constexpr const char *names[] = {
+     "request", "requestWait", "capture", "unchanged", "rotate", "resize", "lock",
+-    "mark", "clientScale", "jpeg", "write", "update", "drop"
++    "mark", "clientScale", "jpeg", "write", "update", "drop", "avc"
+ };
+ static_assert(sizeof(names) / sizeof(*names) == StageCount, "timing stage mismatch");
+
+@@ -64,6 +67,14 @@
+ static CaptureBudget captures; // Main display-link thread only.
+ static std::atomic<bool> feeding{false};
+ static FeedWindow feedWindow;
++// Only the output thread touches the encoder. An in-flight frame keeps it alive.
++static std::shared_ptr<Encoder> video;
++static bool videoReady = false; // guarded, like owner
++static void endPreview() {
++    feeding.store(false);
++    videoReady = false;
++    video.reset();
++}
+ static thread_local Us feedFrameEpoch = 0;
+ static Us epoch = 0, elapsed = 0, pending = 0;
+ static thread_local Us updateStart = 0;
+@@ -115,7 +126,7 @@
+     if (t < epoch || t - epoch >= 50000000 || probe.fd < 0 ||
+         getsockopt(probe.fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &info, &size) ||
+         size < offsetof(struct tcp_connection_info, tcpi_txretransmitbytes) + sizeof(info.tcpi_txretransmitbytes)) {
+-        feeding.store(false);
++        endPreview();
+         return false;
+     }
+     if (feedWindow.allow(t, info.tcpi_snd_sbbytes, info.tcpi_snd_wnd,
+@@ -135,8 +146,11 @@
+     {
+         std::lock_guard<std::mutex> lk(guard);
+         if (feeding.load() && active.load() && feedFrameEpoch == epoch && owner == cl && clients == 1) {
+-            sraRgnOr(cl->requestedRegion, cl->modifiedRegion);
+-            pthread_cond_signal(&cl->updateCond);
++            if (video) endPreview();
++            else {
++                sraRgnOr(cl->requestedRegion, cl->modifiedRegion);
++                pthread_cond_signal(&cl->updateCond);
++            }
+         }
+     }
+     pthread_mutex_unlock(&cl->updateMutex);
+@@ -152,23 +166,25 @@
+         cl->screen->width / 2 != (int)small.width || cl->screen->height / 2 != (int)small.height ||
+         s->width != (int)small.width || s->height != (int)small.height ||
+         s->paddedWidthInBytes != (int)small.rowBytes) {
+-        feeding.store(false);
++        endPreview();
+         return;
+     }
+     const auto r = updatePreview(small, s->frameBuffer, cl->screen->width, cl->screen->height);
+     if (r.right) {
+         auto area = sraRgnCreateRect(r.left, r.top, r.right, r.bottom);
+-        if (!area) { feeding.store(false); return; }
++        if (!area) { endPreview(); return; }
+         sraRgnOr(cl->modifiedRegion, area);
+         sraRgnDestroy(area);
+-        sraRgnOr(cl->requestedRegion, cl->modifiedRegion);
++        // In AVC mode the client still asks for every update, just like Tight.
++        if (video) videoReady = true;
++        else sraRgnOr(cl->requestedRegion, cl->modifiedRegion);
+         pthread_cond_signal(&cl->updateCond);
+         captures.published();
+     }
+ }
+
+ static void clear() {
+-    feeding.store(false);
++    endPreview();
+     releaseProbe();
+     active.store(false);
+     owner = nullptr;
+@@ -188,7 +204,7 @@
+     if (!active.load() || begin < epoch || begin > end) return;
+     if (end - epoch >= limit) {
+         elapsed = limit;
+-        feeding.store(false);
++        endPreview();
+         releaseProbe();
+         active.store(false);
+         return;
+@@ -261,20 +277,23 @@
+             epoch = now();
+             sampleSender(epoch);
+             active.store(true);
+-            return "TV315:started:feed3";
++            return "TV315:started:avc1";
+         }
+         if (owner != cl) return {};
+         if (length == 10 && !std::memcmp(cmd + 6, "heat", 4) && active.load()) {
+             return "TV315:heat:" + std::to_string((int)[NSProcessInfo processInfo].thermalState)
+                 + ":" + std::to_string(CaptureBudget::rate);
+         }
+-        if (length == 10 && !std::memcmp(cmd + 6, "feed", 4)) {
++        // avc1 is an explicit offer of RFB encoding 50 for a half-sized preview.
++        const bool avc = length == 10 && !std::memcmp(cmd + 6, "avc1", 4);
++        if (avc || (length == 10 && !std::memcmp(cmd + 6, "feed", 4))) {
+             if (!active.load() || feeding.load() || probe.fd < 0 || !tv315SingleViewer() ||
+                 now() - epoch >= 5000000) return "TV315:unavailable";
+-            return "TV315:feed";
++            if (avc && !tv315VideoViewer()) return "TV315:unavailable";
++            return avc ? "TV315:avc1" : "TV315:feed";
+         }
+         if (length == 10 && !std::memcmp(cmd + 6, "stop", 4)) {
+-            feeding.store(false);
++            endPreview();
+             if (active.exchange(false)) {
+                 const Us t = now();
+                 elapsed = t - epoch;
+@@ -320,9 +339,10 @@
+     // Serialize with the original update thread. No stats lock held here.
+     pthread_mutex_lock(&cl->sendMutex);
+     if (cl->ublen == 0 && rfbSendTextChatMessage(cl, (uint32_t)out.size(), out.data()) &&
+-        out == "TV315:feed") {
++        (out == "TV315:feed" || out == "TV315:avc1")) {
+         std::lock_guard<std::mutex> lk(guard);
+         if (active.load() && owner == cl && clients == 1) {
++            if (out == "TV315:avc1") video = std::make_shared<Encoder>();
+             feedWindow = {};
+             captures.preview.store(true);
+             feeding.store(true);
+@@ -360,3 +380,58 @@
+     tv315::record(tv315::Write, t, rc > 0 && len > 0 ? (unsigned)len : 0, rc <= 0);
+     return rc;
+ }
++
++// main.o runs this on the normal output thread under sendMutex. The preview
++// and the client remain valid for the entire call. No asynchronous socket use.
++extern "C" rfbBool p15SendFramebufferUpdate(rfbClientPtr cl, sraRegionPtr region) {
++    using namespace tv315;
++    std::shared_ptr<Encoder> enc;
++    if (feeding.load()) {
++        std::lock_guard<std::mutex> lk(guard);
++        if (video && videoReady && active.load() && owner == cl && clients == 1) {
++            enc = video;
++            videoReady = false;
++        }
++    }
++    if (!enc) return rfbSendFramebufferUpdate(cl, region);
++    const auto s = cl->scaledScreen;
++    std::vector<uint8_t> data;
++    bool key = false;
++    cl->screen->displayHook(cl);
++    const auto start = now();
++    const bool valid = cl->ublen == 0 && s && s != cl->screen && s->bitsPerPixel == 32 &&
++        s->width == cl->screen->width / 2 && s->height == cl->screen->height / 2 &&
++        s->width >= 128 && s->width <= 1024 && s->height >= 128 && s->height <= 1024 &&
++        s->paddedWidthInBytes == s->width * 4 && s->frameBuffer;
++    bool ok = false;
++    @autoreleasepool {
++        ok = valid && enc->encode(s->frameBuffer, s->width, s->height, s->paddedWidthInBytes,
++                                  data, key) && !data.empty() && data.size() <= 1024 * 1024;
++    }
++    record(Avc, start, data.size(), !ok);
++    {
++        std::lock_guard<std::mutex> lk(guard);
++        if (video != enc) ok = false;
++        else if (!ok) endPreview();
++    }
++    if (!ok) {
++        // No AVC bytes sent. The scaled buffer and regions are still intact.
++        cl->screen->displayFinishedHook(cl, FALSE);
++        return rfbSendFramebufferUpdate(cl, region);
++    }
++    // A single complete rectangle covers every pending region. Feed mode does
++    // not manufacture requests here, so a stalled viewer cannot queue frames.
++    pthread_mutex_lock(&cl->updateMutex);
++    sraRgnMakeEmpty(cl->modifiedRegion);
++    sraRgnMakeEmpty(cl->requestedRegion);
++    sraRgnMakeEmpty(cl->copyRegion);
++    pthread_mutex_unlock(&cl->updateMutex);
++    const uint32_t header[] = {htonl(1), 0, htonl((uint32_t(s->width) << 16) | s->height),
++                               htonl(50), htonl(uint32_t(data.size())), htonl(key ? 2 : 0)};
++    const auto h = reinterpret_cast<const uint8_t *>(header);
++    data.insert(data.begin(), h, h + sizeof(header));
++    const int rc = p15WriteExact(cl, reinterpret_cast<const char *>(data.data()), (int)data.size());
++    cl->screen->displayFinishedHook(cl, rc > 0);
++    if (rc <= 0) rfbCloseClient(cl);
++    return rc > 0;
++}
+diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
+--- a/src/trollvncserver.mm
++++ b/src/trollvncserver.mm
+@@ -1971,6 +1971,10 @@
+ #pragma mark - Display Hooks
+
+ static std::atomic<int> gInflight(0);
++
++static bool tv315VideoViewer() {
++    return !isRepeaterEnabled() && !gCursorEnabled && gBytesPerPixel == 4;
++}
+
+ static bool tv315SingleViewer() {
+     return tv315::viewers.load() == 1 && !gAsyncSwapEnabled && gFullscreenThresholdPercent == 0;
+diff --git a/src/TV315Encoder.h b/src/TV315Encoder.h
+new file mode 100644
+--- /dev/null
++++ b/src/TV315Encoder.h
+@@ -0,0 +1,185 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#pragma once
++#import <Foundation/Foundation.h>
++#import <VideoToolbox/VideoToolbox.h>
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++namespace tv315 {
++// One serial worker owns the session. The caller retains the unpadded display size.
++class Encoder {
++    static constexpr size_t limit = 1024 * 1024;
++    VTCompressionSessionRef session = nullptr;
++    int sourceWidth = 0, sourceHeight = 0;
++    int64_t frame = 0;
++
++    void reset() {
++        if (session) {
++            VTCompressionSessionInvalidate(session);
++            CFRelease(session);
++            session = nullptr;
++        }
++        frame = 0;
++    }
++
++    bool open(int width, int height) {
++        reset();
++        // The low-latency H.264 mode requires hardware, disables B frames and
++        // uses an infinite GOP. Do not retry with an unrestricted encoder.
++        if (@available(iOS 14.5, macOS 11.3, *)) {
++            NSDictionary *spec = @{
++                (__bridge NSString *)kVTVideoEncoderSpecification_EnableLowLatencyRateControl : @YES
++            };
++            NSDictionary *attrs = @{
++                (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA),
++                (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{}
++            };
++            if (VTCompressionSessionCreate(nullptr, width + (width & 1), height + (height & 1),
++                    kCMVideoCodecType_H264, (__bridge CFDictionaryRef)spec, (__bridge CFDictionaryRef)attrs,
++                    nullptr, nullptr, nullptr, &session) || !session)
++                return false;
++        } else {
++            return false;
++        }
++        NSDictionary *settings = @{
++            (__bridge NSString *)kVTCompressionPropertyKey_RealTime : @YES,
++            (__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate : @220000,
++            (__bridge NSString *)kVTCompressionPropertyKey_ExpectedFrameRate : @12
++        };
++        if (VTSessionSetProperties(session, (__bridge CFDictionaryRef)settings) ||
++            VTCompressionSessionPrepareToEncodeFrames(session))
++            return false;
++        sourceWidth = width;
++        sourceHeight = height;
++        return true;
++    }
++
++    bool copyPixels(CVPixelBufferRef buffer, const uint8_t *src, int stride) const {
++        const size_t w = sourceWidth, h = sourceHeight;
++        const size_t pw = w + (w & 1), ph = h + (h & 1);
++        if (CVPixelBufferGetPixelFormatType(buffer) != kCVPixelFormatType_32BGRA ||
++            CVPixelBufferGetWidth(buffer) != pw || CVPixelBufferGetHeight(buffer) != ph ||
++            CVPixelBufferLockBaseAddress(buffer, 0))
++            return false;
++        auto *dst = static_cast<uint8_t *>(CVPixelBufferGetBaseAddress(buffer));
++        const size_t pitch = CVPixelBufferGetBytesPerRow(buffer);
++        const bool valid = dst && pitch >= pw * 4 && pitch <= CVPixelBufferGetDataSize(buffer) / ph;
++        if (valid) {
++            for (size_t y = 0; y < h; ++y) {
++                uint8_t *row = dst + y * pitch;
++                std::memcpy(row, src + y * stride, w * 4);
++                if (pw != w) std::memcpy(row + w * 4, row + (w - 1) * 4, 4);
++            }
++            if (ph != h) std::memcpy(dst + h * pitch, dst + (h - 1) * pitch, pw * 4);
++        }
++        return CVPixelBufferUnlockBaseAddress(buffer, 0) == 0 && valid;
++    }
++
++    static bool unpack(CMSampleBufferRef sample, std::vector<uint8_t> &out, bool &key) {
++        if (!sample || !CMSampleBufferDataIsReady(sample) || CMSampleBufferGetNumSamples(sample) != 1)
++            return false;
++        auto fmt = CMSampleBufferGetFormatDescription(sample);
++        auto data = CMSampleBufferGetDataBuffer(sample);
++        size_t sets = 0;
++        int prefix = 0;
++        if (!fmt || !data || CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
++                fmt, 0, nullptr, nullptr, &sets, &prefix) ||
++            (prefix != 1 && prefix != 2 && prefix != 4))
++            return false;
++        const size_t size = CMBlockBufferGetDataLength(data);
++        if (!size || size > limit) return false;
++
++        // AVCC can span multiple memory blocks. Only accept a single slice.
++        size_t offset = 0, bytes = 0;
++        for (size_t pos = 0; pos < size;) {
++            uint8_t header[5];
++            if (size - pos <= size_t(prefix) ||
++                CMBlockBufferCopyDataBytes(data, pos, prefix + 1, header))
++                return false;
++            size_t n = 0;
++            for (int i = 0; i < prefix; ++i) n = (n << 8) | header[i];
++            pos += prefix;
++            if (!n || n > size - pos || (header[prefix] & 0x80)) return false;
++            const int type = header[prefix] & 31;
++            if (type == 1 || type == 5) {
++                if (bytes || n < 2) return false;
++                key = type == 5;
++                offset = pos;
++                bytes = n;
++            } else if (type < 6 || type > 12) {
++                return false;
++            }
++            pos += n;
++        }
++        if (!bytes) return false;
++        if (key) {
++            bool sps = false, pps = false;
++            for (size_t i = 0; i < sets; ++i) {
++                const uint8_t *p = nullptr;
++                size_t n = 0;
++                if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, i, &p, &n, nullptr, nullptr) ||
++                    !p || n < 2 || n > limit - 4 || out.size() > limit - 4 - n)
++                    return false;
++                const int type = p[0] & 31;
++                if (type == 7) sps = true;
++                else if (type == 8 && sps) pps = true;
++                else return false;
++                out.insert(out.end(), {0, 0, 0, 1});
++                out.insert(out.end(), p, p + n);
++            }
++            if (!sps || !pps) return false;
++        }
++        if (bytes > limit - 4 || out.size() > limit - 4 - bytes) return false;
++        out.insert(out.end(), {0, 0, 0, 1});
++        const size_t start = out.size();
++        out.resize(start + bytes);
++        return CMBlockBufferCopyDataBytes(data, offset, bytes, out.data() + start) == 0;
++    }
++
++    bool submit(const uint8_t *src, int stride, std::vector<uint8_t> &out, bool &key) {
++        auto pool = VTCompressionSessionGetPixelBufferPool(session);
++        CVPixelBufferRef buffer = nullptr;
++        if (!pool || CVPixelBufferPoolCreatePixelBuffer(nullptr, pool, &buffer) || !buffer) return false;
++        const bool force = frame % 60 == 0;
++        NSDictionary *options = force ? @{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame : @YES} : nil;
++        __block id result = nil;
++        const bool submitted = copyPixels(buffer, src, stride) &&
++            VTCompressionSessionEncodeFrameWithOutputHandler(session, buffer, CMTimeMake(frame, 12),
++                CMTimeMake(1, 12), (__bridge CFDictionaryRef)options, nullptr,
++                ^(OSStatus status, VTEncodeInfoFlags flags, CMSampleBufferRef sample) {
++                    if (!status && !(flags & kVTEncodeInfo_FrameDropped))
++                        result = (__bridge id)sample;
++                }) == 0;
++        CVPixelBufferRelease(buffer);
++        // Drain before returning or accepting another frame, including asynchronous output.
++        if (!submitted || VTCompressionSessionCompleteFrames(session, kCMTimeInvalid) ||
++            !unpack((__bridge CMSampleBufferRef)result, out, key) || (force && !key))
++            return false;
++        ++frame;
++        return true;
++    }
++
++public:
++    Encoder() = default;
++    Encoder(const Encoder &) = delete;
++    Encoder &operator=(const Encoder &) = delete;
++    ~Encoder() { reset(); }
++
++    bool encode(const void *bgra, int width, int height, int stride, std::vector<uint8_t> &annexB, bool &key) {
++        annexB.clear();
++        key = false;
++        if (!bgra || width <= 0 || height <= 0 || width > 4096 || height > 4096 || stride < width * 4)
++            return false;
++        @autoreleasepool {
++            if (((session && width == sourceWidth && height == sourceHeight) || open(width, height)) &&
++                submit(static_cast<const uint8_t *>(bgra), stride, annexB, key))
++                return true;
++            reset();
++            annexB.clear();
++            key = false;
++            return false;
++        }
++    }
++};
++} // namespace tv315
+diff --git a/devkit/test-avc.mm b/devkit/test-avc.mm
+new file mode 100644
+--- /dev/null
++++ b/devkit/test-avc.mm
+@@ -0,0 +1,29 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include "../src/TV315Encoder.h"
++#include <cassert>
++#include <cstdio>
++int main() {
++    @autoreleasepool {
++        tv315::Encoder encoder;
++        std::vector<uint8_t> frame;
++        std::vector<uint32_t> src(554 * 311, 0xff432677);
++        bool key = true;
++        assert(!encoder.encode(src.data(), 554, 311, 2200, frame, key));
++        assert(!key && frame.empty());
++        // Hosted runners may have no hardware encoder. Refusal is a valid
++        // outcome there. A successful session must emit IDR followed by P.
++        if (!encoder.encode(src.data(), 554, 311, 2216, frame, key)) {
++            assert(!key && frame.empty());
++            std::puts("No low latency AVC output on host. Device validation required.");
++            return 0;
++        }
++        assert(key && frame.size() > 20 && (frame[4] & 31) == 7);
++        for (int i = 1; i <= 60; ++i) {
++            src[i * 554 + i] = 0xffffffff;
++            assert(encoder.encode(src.data(), 554, 311, 2216, frame, key));
++            assert(frame.size() > 5 && (frame[4] & 31) == (key ? 7 : 1));
++        }
++        assert(key);
++        std::puts("Host AVC, odd height, 61 frames passed.");
++    }
++}

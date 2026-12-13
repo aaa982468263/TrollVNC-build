@@ -1,4 +1,4 @@
-name: Build TrollVNC direct preview 3.15
+name: Build TrollVNC hardware AVC preview 3.15
 on:
   push:
     branches: [codex/timing-315]
@@ -35,8 +35,6 @@ jobs:
           echo "b9cbd5763e39e0135dd81892536e15c1287cf4bab9ba710acd4fc0acbb902902  timing-input/TrollVNC-3.15-timing.patch" | shasum -a 256 -c -
           git apply --check timing-input/TrollVNC-3.15-timing.patch
           git apply timing-input/TrollVNC-3.15-timing.patch
-          python3 devkit/prepare-timing.py
-          echo "4f106a379b3485ec4c1317c009b56264e2c023d29529447380f8b9554c314e7a  lib/libvnc315.a" | shasum -a 256 -c -
       - name: Apply the capture budget and verify changed regions
         run: |
           echo "f3b3bc758fba6d36dbd4dada8e803a9e3c2f71d94b785608eb6af54a5aeb960b  timing-input/TrollVNC-3.15-demand.patch" | shasum -a 256 -c -
@@ -48,11 +46,18 @@ jobs:
           echo "8da77e1b0aea594ae46583db6259d89094936cba20026b4c049d48795117cb82  timing-input/TrollVNC-3.15-direct.patch" | shasum -a 256 -c -
           git apply --check timing-input/TrollVNC-3.15-direct.patch
           git apply timing-input/TrollVNC-3.15-direct.patch
+          echo "8fa40d30b789e81fc62232c4f816c935922896f48807b5270b1b8a3c249c71bb  timing-input/TrollVNC-3.15-avc.patch" | shasum -a 256 -c -
+          git apply --check timing-input/TrollVNC-3.15-avc.patch
+          git apply timing-input/TrollVNC-3.15-avc.patch
+          python3 devkit/prepare-timing.py
+          echo "7b53972121260e3e1542fc6f74454c129f47a5621d51888295cca1e14572c7a5  lib/libvnc315.a" | shasum -a 256 -c -
           if grep -E 'coolSince|updateThermal|NSProcessInfoThermalState(Serious|Critical)' src/TV315Demand.h src/TV315Timing.h src/trollvncserver.mm; then exit 1; fi
           xcrun --sdk macosx clang++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined devkit/test-demand.cpp -framework Accelerate -o "$RUNNER_TEMP/test-demand"
           "$RUNNER_TEMP/test-demand"
           xcrun --sdk macosx clang++ -std=c++20 -O3 devkit/test-demand.cpp -framework Accelerate -o "$RUNNER_TEMP/bench-preview"
           PREVIEW_BENCH=1 "$RUNNER_TEMP/bench-preview"
+          xcrun --sdk macosx clang++ -std=c++20 -fobjc-arc -fsanitize=address,undefined devkit/test-avc.mm -framework Foundation -framework VideoToolbox -framework CoreVideo -framework CoreMedia -framework CoreFoundation -o "$RUNNER_TEMP/test-avc"
+          "$RUNNER_TEMP/test-avc"
       - name: Prepare build tools
         run: |
           xcodebuild -version
@@ -73,13 +78,14 @@ jobs:
           FINALPACKAGE=1 gmake clean package
       - name: Inspect package
         run: |
-          cp packages/*.tipa TrollVNC-3.15-feed3.tipa
-          shasum -a 256 TrollVNC-3.15-feed3.tipa
+          cp packages/*.tipa TrollVNC-3.15-avc1.tipa
+          shasum -a 256 TrollVNC-3.15-avc1.tipa
           unzip -q packages/*.tipa -d "$RUNNER_TEMP/inspect"
           cd "$RUNNER_TEMP/inspect/Payload/TrollVNC.app"
           test -d TrollVNCPrefs.bundle
           test -d webclients
-          LC_ALL=C grep -aqF 'TV315:started:feed3' trollvncserver
+          LC_ALL=C grep -aqF 'TV315:started:avc1' trollvncserver
+          otool -L trollvncserver | grep VideoToolbox
           LC_ALL=C grep -aqF 'TV315:stopped:' trollvncserver
           for bin in TrollVNC trollvncmanager trollvncserver; do
             file "$bin"
@@ -91,7 +97,7 @@ jobs:
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: TrollVNC-3.15-feed3
-          path: TrollVNC-3.15-feed3.tipa
+          name: TrollVNC-3.15-avc1
+          path: TrollVNC-3.15-avc1.tipa
           if-no-files-found: error
           retention-days: 3
