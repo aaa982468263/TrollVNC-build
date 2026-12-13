@@ -39,10 +39,10 @@ jobs:
           echo "4f106a379b3485ec4c1317c009b56264e2c023d29529447380f8b9554c314e7a  lib/libvnc315.a" | shasum -a 256 -c -
       - name: Apply the capture budget and verify changed regions
         run: |
-          echo "eff74c5a318d028acde53296c7c58d00ecc594f599552c59ac3a90f1f11a27f2  timing-input/TrollVNC-3.15-demand.patch" | shasum -a 256 -c -
+          echo "f3b3bc758fba6d36dbd4dada8e803a9e3c2f71d94b785608eb6af54a5aeb960b  timing-input/TrollVNC-3.15-demand.patch" | shasum -a 256 -c -
           git apply --check timing-input/TrollVNC-3.15-demand.patch
           git apply timing-input/TrollVNC-3.15-demand.patch
-          xcrun --sdk macosx clang++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined devkit/test-demand.cpp -o "$RUNNER_TEMP/test-demand"
+          xcrun --sdk macosx clang++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined devkit/test-demand.cpp -framework Accelerate -o "$RUNNER_TEMP/test-demand"
           "$RUNNER_TEMP/test-demand"
       - name: Prepare build tools
         run: |
@@ -64,13 +64,13 @@ jobs:
           FINALPACKAGE=1 gmake clean package
       - name: Inspect package
         run: |
-          cp packages/*.tipa TrollVNC-3.15-demand1.tipa
-          shasum -a 256 TrollVNC-3.15-demand1.tipa
+          cp packages/*.tipa TrollVNC-3.15-demand2.tipa
+          shasum -a 256 TrollVNC-3.15-demand2.tipa
           unzip -q packages/*.tipa -d "$RUNNER_TEMP/inspect"
           cd "$RUNNER_TEMP/inspect/Payload/TrollVNC.app"
           test -d TrollVNCPrefs.bundle
           test -d webclients
-          LC_ALL=C grep -aqF 'TV315:started:demand1' trollvncserver
+          LC_ALL=C grep -aqF 'TV315:started:demand2' trollvncserver
           LC_ALL=C grep -aqF 'TV315:stopped:' trollvncserver
           for bin in TrollVNC trollvncmanager trollvncserver; do
             file "$bin"
@@ -82,7 +82,7 @@ jobs:
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: TrollVNC-3.15-demand1
-          path: TrollVNC-3.15-demand1.tipa
+          name: TrollVNC-3.15-demand2
+          path: TrollVNC-3.15-demand2.tipa
           if-no-files-found: error
           retention-days: 3

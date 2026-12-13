@@ -2,17 +2,20 @@ diff --git a/src/TV315Demand.h b/src/TV315Demand.h
 new file mode 100644
 --- /dev/null
 +++ b/src/TV315Demand.h
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,112 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +#pragma once
++#include <Accelerate/Accelerate.h>
++#include <atomic>
 +#include <cstdint>
 +#include <cstddef>
 +#include <cstring>
 +
 +namespace tv315 {
-+// Only the display-link thread touches this object. Network threads publish a
-+// sequence number. Finishing a capture never consumes a newer request.
++// The network thread grants one preview after sending. Only the display link
++// updates the remaining fields. A preview never keeps an idle screen active.
 +struct CaptureBudget {
++    std::atomic<bool> preview{false};
 +    uint64_t done = 0;
 +    uint64_t ticket = 0;
 +    uint64_t due = 0;
@@ -33,11 +36,13 @@ new file mode 100644
 +    bool start(uint64_t now, uint64_t requested, bool single, bool busy) {
 +        ticket = requested;
 +        if (!single) return true;
-+        if (busy || (attempt && requested == done && now - attempt < 250000)) return false;
++        if (busy) return false;
 +        // Anchor deadlines to actual callbacks. A little jitter around an
 +        // arbitrary clock boundary must not halve a native 12 Hz stream.
 +        const uint64_t step = 1000000 / rate;
 +        if (now < due || (attempt && now - attempt < step / 2)) return false;
++        if (!preview.exchange(false) && attempt && requested == done && now - attempt < 250000)
++            return false;
 +        if (!due || now - due >= step) due = now + step - 12000;
 +        else due += step;
 +        attempt = now;
@@ -45,6 +50,20 @@ new file mode 100644
 +    }
 +    void published() { done = ticket; }
 +};
++
++// Use the already aligned output dimensions, including an odd short edge.
++static inline vImage_Buffer beforeTurn(const vImage_Buffer &dst, int quarter, void *pixels) {
++    const size_t width = (quarter & 1) ? dst.height : dst.width;
++    const size_t height = (quarter & 1) ? dst.width : dst.height;
++    return {pixels, height, width, width * 4};
++}
++
++static inline vImage_Error turn(const vImage_Buffer &src, const vImage_Buffer &dst, int quarter) {
++    const uint8_t angle[] = {kRotate0DegreesClockwise, kRotate90DegreesClockwise,
++                             kRotate180DegreesClockwise, kRotate270DegreesClockwise};
++    uint8_t bg[4] = {};
++    return vImageRotate90_ARGB8888(&src, &dst, angle[quarter], bg, kvImageNoFlags);
++}
 +
 +struct Area {
 +    int left, top, right, bottom;
@@ -100,7 +119,7 @@ diff --git a/devkit/test-demand.cpp b/devkit/test-demand.cpp
 new file mode 100644
 --- /dev/null
 +++ b/devkit/test-demand.cpp
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,128 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +#include "../src/TV315Demand.h"
 +#include <cassert>
@@ -108,7 +127,56 @@ new file mode 100644
 +#include <random>
 +#include <vector>
 +
++// Compare the same high-quality filter in both orders on padded BGRA rows.
++static void compareTurns(int quarter, size_t w, size_t h) {
++    const size_t stride = 1248;
++    std::vector<uint32_t> src(stride * 2208), big(1242 * 2208);
++    std::vector<uint32_t> small(w * h), ref(w * h), got(w * h);
++    for (unsigned y = 0; y < 2208; ++y) {
++        for (unsigned x = 0; x < 1242; ++x) {
++            uint32_t p = (y >> 4) * 256 + (x >> 3) + ((x > 621) << 23);
++            if (x % 71 == 0 || y % 89 == 0) p = 0xffffff;
++            src[y * stride + x] = p | 0xff000000u;
++        }
++    }
++    vImage_Buffer in{src.data(), 2208, 1242, stride * 4};
++    vImage_Buffer old{ref.data(), h, w, w * 4}, out{got.data(), h, w, w * 4};
++    auto a = tv315::beforeTurn(in, quarter, big.data());
++    auto b = tv315::beforeTurn(out, quarter, small.data());
++    assert(!tv315::turn(in, a, quarter));
++    assert(!vImageScale_ARGB8888(&a, &old, nullptr, kvImageHighQualityResampling));
++    assert(!vImageScale_ARGB8888(&in, &b, nullptr, kvImageHighQualityResampling));
++    assert(!tv315::turn(b, out, quarter));
++    uint64_t difference = 0, visible = 0;
++    for (size_t i = 0; i < w * h; ++i) {
++        for (int k : {0, 8, 16}) {
++            int d = std::abs(int((ref[i] >> k) & 255) - int((got[i] >> k) & 255));
++            difference += d;
++            visible += d > 8;
++        }
++    }
++    const double mean = difference / (3.0 * w * h);
++    const double tail = visible / (3.0 * w * h);
++    std::printf("turn %d %zux%zu mean %.4f above8 %.5f\n", quarter, w, h, mean, tail);
++    assert(mean < 1.0 && tail < 0.01);
++}
++
 +int main() {
++    compareTurns(1, 1104, 621);
++    compareTurns(3, 1104, 621);
++    compareTurns(2, 624, 1109);
++    compareTurns(1, 1108, 623);
++    tv315::CaptureBudget idle;
++    assert(idle.start(1, 1, true, false));
++    idle.published();
++    idle.preview.store(true);
++    assert(!idle.start(84000, 1, true, true));
++    assert(idle.start(85000, 1, true, false));
++    // An unchanged preview, with no real viewer demand, consumes only one turn.
++    assert(!idle.start(168000, 1, true, false));
++    assert(idle.start(169000, 2, true, false));
++    idle.published();
++    assert(!idle.start(253000, 2, true, false));
 +    tv315::CaptureBudget budget;
 +    uint64_t serial = 1;
 +    assert(budget.start(1, serial, true, false));
@@ -178,7 +246,7 @@ new file mode 100644
 +        const auto r = tv315::changedArea(a.data(), b.data(), width, height);
 +        assert(!r.left && !r.top && r.right == width && r.bottom == height);
 +    }
-+    std::puts("demand1: capture gate and changed bounds passed");
++    std::puts("demand2: capture gate and changed bounds passed");
 +}
 diff --git a/src/TV315Timing.h b/src/TV315Timing.h
 --- a/src/TV315Timing.h
@@ -223,7 +291,7 @@ diff --git a/src/TV315Timing.h b/src/TV315Timing.h
              sampleSender(epoch);
              active.store(true);
 -            return "TV315:started:send1";
-+            return "TV315:started:demand1";
++            return "TV315:started:demand2";
          }
          if (owner != cl) return {};
          if (length == 10 && !std::memcmp(cmd + 6, "stop", 4)) {
@@ -274,17 +342,263 @@ diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
  // Track encode life-cycle to provide backpressure via inflight counter
  static void displayHook(rfbClientPtr cl) {
      (void)cl;
-@@ -1983,6 +2001,9 @@
+@@ -1983,6 +2001,8 @@
      (void)cl;
      (void)result;
      tv315::finished(result);
-+    // A 10-15 Hz display link has few callbacks. Prepare one frame after a
-+    // successful send rather than waiting an extra display cycle each time.
-+    if (result && gFpsMax > 0 && gFpsMax <= 15) ++tv315::requested;
++    // Keep at most one upcoming frame within the same capture budget.
++    if (result) tv315::captures.preview.store(true);
      gInflight.fetch_sub(1, std::memory_order_relaxed);
  }
 
-@@ -2540,6 +2561,7 @@
+@@ -2108,7 +2128,6 @@
+     if (gRotateScratchSize >= need && gRotateScratch)
+         return 0;
+     void *nbuf = realloc(gRotateScratch, need);
+-    memset(nbuf, 0, need);
+     if (!nbuf)
+         return -1;
+     gRotateScratch = nbuf;
+@@ -2116,15 +2135,7 @@
+     return 0;
+ }
+
+-NS_INLINE int ensureScaleTemp(size_t srcW, size_t srcH, size_t dstW, size_t dstH, vImage_Flags flags) {
+-    vImage_Buffer s = {.data = NULL,
+-                       .width = (vImagePixelCount)srcW,
+-                       .height = (vImagePixelCount)srcH,
+-                       .rowBytes = srcW * (size_t)gBytesPerPixel};
+-    vImage_Buffer d = {.data = NULL,
+-                       .width = (vImagePixelCount)dstW,
+-                       .height = (vImagePixelCount)dstH,
+-                       .rowBytes = dstW * (size_t)gBytesPerPixel};
++NS_INLINE int ensureScaleTemp(const vImage_Buffer &s, const vImage_Buffer &d, vImage_Flags flags) {
+     vImage_Error need = vImageScale_ARGB8888(&s, &d, NULL, flags | kvImageGetTempBufferSize);
+     if (need < 0)
+         return -1;
+@@ -2134,7 +2145,6 @@
+     if (gScaleTempSize >= nbytes && gScaleTemp)
+         return 0;
+     void *nbuf = realloc(gScaleTemp, nbytes);
+-    memset(nbuf, 0, nbytes);
+     if (!nbuf)
+         return -1;
+     gScaleTemp = nbuf;
+@@ -2323,159 +2333,62 @@
+         }
+     }
+
+-    // Copy/Rotate/Scale into back buffer. ScreenCapturer is always portrait-oriented.
+-    // We rotate by UI orientation then scale to server size.
+-    BOOL dirtyDisabled = (gFullscreenThresholdPercent == 0);
+-
++    // Shrink before rotation so that only the smaller image is turned. When
++    // dimensions differ by a few pixels keep the original pad/crop behavior.
++    const bool dirtyDisabled = gFullscreenThresholdPercent == 0;
+     static int sLastRotQ = -1;
+-    bool rotationChanged = (sLastRotQ == -1) ? false : ((rotQ & 3) != (sLastRotQ & 3));
+-    bool needsRotate = (rotQ != 0);
+-
+-    vImage_Buffer srcBuf = {
+-        .data = base, .height = (vImagePixelCount)height, .width = (vImagePixelCount)width, .rowBytes = srcBPR};
+-
+-    vImage_Buffer stage = srcBuf; // after rotation
+-    vImage_Buffer rotBuf = {0};
+-
++    const bool rotationChanged = sLastRotQ >= 0 && sLastRotQ != rotQ;
++    const vImage_Buffer dst = {gBackBuffer, (size_t)gHeight, (size_t)gWidth, (size_t)gWidth * 4};
++    const vImage_Buffer src = {base, height, width, srcBPR};
++    const auto aligned = tv315::beforeTurn(dst, rotQ, nullptr);
++    const bool scale = abs((int)width - (int)aligned.width) > cNoScalePadThresholdPx ||
++                       abs((int)height - (int)aligned.height) > cNoScalePadThresholdPx;
++    vImage_Buffer pixels = src;
++    uint64_t scaleTime = 0, turnTime = 0;
++    auto render = [&]() -> bool {
++        if (scale) {
++            auto small = dst;
++            if (rotQ) {
++                if (ensureRotateScratch(aligned.width, aligned.height)) return false;
++                small = tv315::beforeTurn(dst, rotQ, gRotateScratch);
++            }
++            const auto start = tv315::now();
++            if (ensureScaleTemp(src, small, kvImageHighQualityResampling) ||
++                vImageScale_ARGB8888(&src, &small, gScaleTemp, kvImageHighQualityResampling))
++                return false;
++            scaleTime = tv315::now() - start;
++            tv315::interval(tv315::Resize, start, start + scaleTime);
++            pixels = small;
++        }
++        if (rotQ) {
++            auto out = dst;
++            if (pixels.width != aligned.width || pixels.height != aligned.height) {
++                if (ensureRotateScratch(width, height)) return false;
++                out = tv315::beforeTurn(src, rotQ, gRotateScratch);
++            }
++            const auto start = tv315::now();
++            if (tv315::turn(pixels, out, rotQ)) return false;
++            turnTime = tv315::now() - start;
++            tv315::interval(tv315::Rotate, start, start + turnTime);
++            pixels = out;
++        }
++        if (pixels.data != dst.data) {
++            const auto start = tv315::now();
++            copyPadOrCropToTight((uint8_t *)dst.data, gWidth, gHeight, (const uint8_t *)pixels.data,
++                                 (int)pixels.width, (int)pixels.height, pixels.rowBytes);
++            scaleTime = tv315::now() - start;
++            tv315::interval(tv315::Resize, start, start + scaleTime);
++        }
++        return true;
++    };
++    if (!render()) {
++        CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
++        return;
++    }
+ #if DEBUG
+-    CFTimeInterval __tv_msRotate = 0.0;
+-    CFTimeInterval __tv_msScaleOrCopy = 0.0;
+-#endif
+-
+-    if (needsRotate) {
+-        const auto rotationStart = tv315::now();
+-
+-#if DEBUG
+-        CFAbsoluteTime __tv_tRot0 = CFAbsoluteTimeGetCurrent();
+-#endif
+-
+-        size_t rotW = (rotQ % 2 == 0) ? (size_t)width : (size_t)height;
+-        size_t rotH = (rotQ % 2 == 0) ? (size_t)height : (size_t)width;
+-        if (ensureRotateScratch(rotW, rotH) != 0) {
+-            CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+-            return;
+-        }
+-
+-        rotBuf.data = gRotateScratch;
+-        rotBuf.width = (vImagePixelCount)rotW;
+-        rotBuf.height = (vImagePixelCount)rotH;
+-        rotBuf.rowBytes = rotW * (size_t)gBytesPerPixel;
+-
+-        uint8_t rotConst = kRotate0DegreesClockwise;
+-        switch (rotQ) {
+-        case 1:
+-            rotConst = kRotate90DegreesClockwise;
+-            break;
+-        case 2:
+-            rotConst = kRotate180DegreesClockwise;
+-            break;
+-        case 3:
+-            rotConst = kRotate270DegreesClockwise;
+-            break;
+-        default:
+-            rotConst = kRotate0DegreesClockwise;
+-            break;
+-        }
+-
+-        uint8_t bg[4] = {0, 0, 0, 0};
+-        vImage_Error rerr = vImageRotate90_ARGB8888(&srcBuf, &rotBuf, rotConst, bg, kvImageNoFlags);
+-        if (rerr != kvImageNoError) {
+-            static BOOL sLoggedRotErrOnce = NO;
+-            if (!sLoggedRotErrOnce) {
+-                sLoggedRotErrOnce = YES;
+-                TVLog(@"vImageRotate90_ARGB8888 failed: %ld", (long)rerr);
+-            }
+-
+-            CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+-            return;
+-        }
+-
+-        stage = rotBuf;
+-        tv315::record(tv315::Rotate, rotationStart);
+-
+-#if DEBUG
+-        CFAbsoluteTime __tv_tRot1 = CFAbsoluteTimeGetCurrent();
+-        __tv_msRotate = (__tv_tRot1 - __tv_tRot0) * 1000.0;
+-        TVLogVerbose(@"rotate %d*90 took %.3f ms (rotW=%zu, rotH=%zu)", rotQ, __tv_msRotate, (size_t)rotBuf.width,
+-                     (size_t)rotBuf.height);
+-#endif
+-    }
+-
+-    const auto resizeStart = tv315::now();
+-    // Scale stage to back buffer (tightly packed)
+-    vImage_Buffer dstBuf = {.data = gBackBuffer,
+-                            .height = (vImagePixelCount)gHeight,
+-                            .width = (vImagePixelCount)gWidth,
+-                            .rowBytes = (size_t)gWidth * (size_t)gBytesPerPixel};
+-    if (stage.width == dstBuf.width && stage.height == dstBuf.height && gScale == 1.0) {
+-
+-#if DEBUG
+-        CFAbsoluteTime __tv_tCopy0 = CFAbsoluteTimeGetCurrent();
+-#endif
+-
+-        copyWithStrideTight((uint8_t *)dstBuf.data, (const uint8_t *)stage.data, gWidth, gHeight, stage.rowBytes);
+-
+-#if DEBUG
+-        CFAbsoluteTime __tv_tCopy1 = CFAbsoluteTimeGetCurrent();
+-        __tv_msScaleOrCopy = (__tv_tCopy1 - __tv_tCopy0) * 1000.0;
+-        TVLogVerbose(@"copy stage->back (tight) took %.3f ms", __tv_msScaleOrCopy);
+-#endif
+-
+-    } else {
+-
+-        // Small-diff pad/crop fast path to avoid vImageScale when sizes are close
+-        int dW = (int)dstBuf.width - (int)stage.width;
+-        int dH = (int)dstBuf.height - (int)stage.height;
+-        if (cNoScalePadThresholdPx > 0 && dW <= cNoScalePadThresholdPx && dW >= -cNoScalePadThresholdPx &&
+-            dH <= cNoScalePadThresholdPx && dH >= -cNoScalePadThresholdPx) {
+-
+-#if DEBUG
+-            CFAbsoluteTime __tv_tPad0 = CFAbsoluteTimeGetCurrent();
+-#endif
+-
+-            copyPadOrCropToTight((uint8_t *)dstBuf.data, (int)dstBuf.width, (int)dstBuf.height,
+-                                 (const uint8_t *)stage.data, (int)stage.width, (int)stage.height, stage.rowBytes);
+-
+-#if DEBUG
+-            CFAbsoluteTime __tv_tPad1 = CFAbsoluteTimeGetCurrent();
+-            __tv_msScaleOrCopy = (__tv_tPad1 - __tv_tPad0) * 1000.0;
+-            TVLogVerbose(@"pad/crop copy stage->back took %.3f ms (stage=%zux%zu -> dst=%dx%d, thr=%d)",
+-                         __tv_msScaleOrCopy, (size_t)stage.width, (size_t)stage.height, gWidth, gHeight,
+-                         cNoScalePadThresholdPx);
+-#endif
+-
+-        } else {
+-
+-#if DEBUG
+-            CFAbsoluteTime __tv_tScale0 = CFAbsoluteTimeGetCurrent();
+-#endif
+-
+-            if (ensureScaleTemp(stage.width, stage.height, dstBuf.width, dstBuf.height, kvImageHighQualityResampling) !=
+-                0) {
+-                CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+-                return;
+-            }
+-
+-            vImage_Error err = vImageScale_ARGB8888(&stage, &dstBuf, gScaleTemp, kvImageHighQualityResampling);
+-            if (err != kvImageNoError) {
+-                static BOOL sLoggedVImageErrOnce = NO;
+-                if (!sLoggedVImageErrOnce) {
+-                    sLoggedVImageErrOnce = YES;
+-                    TVLog(@"vImageScale_ARGB8888 failed: %ld", (long)err);
+-                }
+-                CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+-                return;
+-            }
+-
+-#if DEBUG
+-            CFAbsoluteTime __tv_tScale1 = CFAbsoluteTimeGetCurrent();
+-            __tv_msScaleOrCopy = (__tv_tScale1 - __tv_tScale0) * 1000.0;
+-            TVLogVerbose(@"scale stage->back took %.3f ms (stage=%zux%zu -> dst=%dx%d)", __tv_msScaleOrCopy,
+-                         (size_t)stage.width, (size_t)stage.height, gWidth, gHeight);
+-#endif
+-        }
+-    }
+-    tv315::record(tv315::Resize, resizeStart);
++    const double __tv_msScaleOrCopy = scaleTime / 1000.0;
++    const double __tv_msRotate = turnTime / 1000.0;
++#endif
+
+ #if DEBUG
+     CFAbsoluteTime __tv_tUnlock0 = CFAbsoluteTimeGetCurrent();
+@@ -2540,6 +2453,7 @@
  #endif
          }
 
@@ -292,7 +606,7 @@ diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
          // Skip dirty detection for this frame after rotation; return early
          sLastRotQ = rotQ;
 
-@@ -2597,8 +2619,17 @@
+@@ -2597,8 +2511,17 @@
              const auto waitStart = tv315::now();
              lockAllClientsBlocking();
              const auto acquired = tv315::now();
