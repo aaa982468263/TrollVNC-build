@@ -1,0 +1,201 @@
+diff --git a/src/TV315Demand.h b/src/TV315Demand.h
+--- a/src/TV315Demand.h
++++ b/src/TV315Demand.h
+@@ -44,6 +44,19 @@
+         return true;
+     }
+     void published() { done = ticket; }
++};
++
++// Opt-in preview only. No catch-up burst, even on a jittery display link.
++struct FeedWindow {
++    uint64_t attempts[12]{};
++    unsigned next = 0;
++    bool allow(uint64_t t, uint32_t outstanding, uint32_t window, bool recovering) {
++        if (outstanding || !window || recovering) return false;
++        if (attempts[next] && t - attempts[next] < 1000000) return false;
++        attempts[next] = t;
++        next = (next + 1) % 12;
++        return true;
++    }
+ };
+
+ // Use the already aligned output dimensions, including an odd short edge.
+diff --git a/devkit/test-demand.cpp b/devkit/test-demand.cpp
+--- a/devkit/test-demand.cpp
++++ b/devkit/test-demand.cpp
+@@ -44,6 +44,15 @@
+     compareTurns(3, 1104, 621);
+     compareTurns(2, 624, 1109);
+     compareTurns(1, 1108, 623);
++    tv315::FeedWindow feed;
++    assert(!feed.allow(1000, 1, 65535, false));
++    assert(!feed.allow(1000, 0, 0, false));
++    assert(!feed.allow(1000, 0, 65535, true));
++    for (unsigned i = 0; i < 12; ++i)
++        assert(feed.allow(1000 + i * 83000, 0, 65535, false));
++    assert(!feed.allow(1000999, 0, 65535, false));
++    assert(feed.allow(1001000, 0, 65535, false));
++    assert(!feed.allow(1001010, 0, 65535, false));
+     tv315::CaptureBudget idle;
+     assert(idle.start(1, 1, true, false));
+     idle.published();
+diff --git a/src/TV315Timing.h b/src/TV315Timing.h
+--- a/src/TV315Timing.h
++++ b/src/TV315Timing.h
+@@ -9,6 +9,10 @@
+ #include <string>
+ #include <jpeg/turbojpeg.h>
+ #include <rfb/rfb.h>
++extern "C" {
++#include <rfb/rfbregion.h>
++}
++static bool tv315SingleViewer();
+
+ namespace tv315 {
+ using Us = unsigned long long;
+@@ -58,6 +62,9 @@
+ static std::atomic<int> viewers{0};
+ static std::atomic<uint64_t> requested{1};
+ static CaptureBudget captures; // Main display-link thread only.
++static std::atomic<bool> feeding{false};
++static FeedWindow feedWindow;
++static thread_local Us feedFrameEpoch = 0;
+ static Us epoch = 0, elapsed = 0, pending = 0;
+ static thread_local Us updateStart = 0;
+
+@@ -98,7 +105,44 @@
+         s.requestNo = probe.requests;
+     }
+ }
++// Reuse the measurement socket. Only the display link checks for room.
++// No encoder or sender work is queued while a previous frame is outstanding.
++static bool feedReady(Us t) {
++    std::lock_guard<std::mutex> lk(guard);
++    if (!feeding.load() || !active.load()) return false;
++    struct tcp_connection_info info{};
++    socklen_t size = sizeof(info);
++    if (t < epoch || t - epoch >= 50000000 || probe.fd < 0 ||
++        getsockopt(probe.fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &info, &size) ||
++        size < offsetof(struct tcp_connection_info, tcpi_txretransmitbytes) + sizeof(info.tcpi_txretransmitbytes)) {
++        feeding.store(false);
++        return false;
++    }
++    if (feedWindow.allow(t, info.tcpi_snd_sbbytes, info.tcpi_snd_wnd,
++                         (info.tcpi_flags & TCPCI_FLAG_LOSSRECOVERY) != 0)) {
++        feedFrameEpoch = epoch;
++        return true;
++    }
++    captures.preview.store(true); // Check again at the next eligible display tick.
++    return false;
++}
++
++// Called under sendMutex with a live iterator reference, after marking the frame.
++// Wake the normal RFB update thread. Never encode from the display callback.
++static void offerFrame(rfbClientPtr cl) {
++    if (!feedFrameEpoch || !feeding.load()) return;
++    pthread_mutex_lock(&cl->updateMutex);
++    {
++        std::lock_guard<std::mutex> lk(guard);
++        if (feeding.load() && active.load() && feedFrameEpoch == epoch && owner == cl && clients == 1) {
++            sraRgnOr(cl->requestedRegion, cl->modifiedRegion);
++            pthread_cond_signal(&cl->updateCond);
++        }
++    }
++    pthread_mutex_unlock(&cl->updateMutex);
++}
+ static void clear() {
++    feeding.store(false);
+     releaseProbe();
+     active.store(false);
+     owner = nullptr;
+@@ -118,6 +162,7 @@
+     if (!active.load() || begin < epoch || begin > end) return;
+     if (end - epoch >= limit) {
+         elapsed = limit;
++        feeding.store(false);
+         releaseProbe();
+         active.store(false);
+         return;
+@@ -190,10 +235,16 @@
+             epoch = now();
+             sampleSender(epoch);
+             active.store(true);
+-            return "TV315:started:demand2";
++            return "TV315:started:feed1";
+         }
+         if (owner != cl) return {};
++        if (length == 10 && !std::memcmp(cmd + 6, "feed", 4)) {
++            if (!active.load() || feeding.load() || probe.fd < 0 || !tv315SingleViewer() ||
++                now() - epoch >= 5000000) return "TV315:unavailable";
++            return "TV315:feed";
++        }
+         if (length == 10 && !std::memcmp(cmd + 6, "stop", 4)) {
++            feeding.store(false);
+             if (active.exchange(false)) {
+                 const Us t = now();
+                 elapsed = t - epoch;
+@@ -238,7 +289,15 @@
+     if (out.empty() || out.size() > rfbTextMaxSize) return;
+     // Serialize with the original update thread. No stats lock held here.
+     pthread_mutex_lock(&cl->sendMutex);
+-    if (cl->ublen == 0) rfbSendTextChatMessage(cl, (uint32_t)out.size(), out.data());
++    if (cl->ublen == 0 && rfbSendTextChatMessage(cl, (uint32_t)out.size(), out.data()) &&
++        out == "TV315:feed") {
++        std::lock_guard<std::mutex> lk(guard);
++        if (active.load() && owner == cl && clients == 1) {
++            feedWindow = {};
++            captures.preview.store(true);
++            feeding.store(true);
++        }
++    }
+     pthread_mutex_unlock(&cl->sendMutex);
+ }
+ } // namespace tv315
+diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
+--- a/src/trollvncserver.mm
++++ b/src/trollvncserver.mm
+@@ -1986,8 +1986,10 @@
+                                            state >= NSProcessInfoThermalStateSerious ? 6u : 12u);
+         checkAt = now + 1000000;
+     }
+-    return tv315::captures.start(now, tv315::requested.load(), tv315SingleViewer(),
+-                                 gInflight.load(std::memory_order_relaxed) > 0);
++    if (!tv315::captures.start(now, tv315::requested.load(), tv315SingleViewer(),
++                              gInflight.load(std::memory_order_relaxed) > 0)) return false;
++    tv315::feedFrameEpoch = 0;
++    return !tv315::feeding.load() || tv315::feedReady(now);
+ }
+
+ // Track encode life-cycle to provide backpressure via inflight counter
+@@ -2254,10 +2256,11 @@
+     rfbReleaseClientIterator(it);
+ }
+
+-NS_INLINE void unlockAllClientsBlocking(void) {
++NS_INLINE void unlockAllClientsBlocking(bool changed = false) {
+     rfbClientIteratorPtr it = rfbGetClientIterator(gScreen);
+     rfbClientPtr cl;
+     while ((cl = rfbClientIteratorNext(it))) {
++        if (changed) tv315::offerFrame(cl);
+         pthread_mutex_unlock(&cl->sendMutex);
+     }
+     rfbReleaseClientIterator(it);
+@@ -2444,7 +2447,7 @@
+             lockAllClientsBlocking();
+             swapBuffers();
+             rfbMarkRectAsModified(gScreen, 0, 0, gWidth, gHeight);
+-            unlockAllClientsBlocking();
++            unlockAllClientsBlocking(true);
+
+ #if DEBUG
+             CFAbsoluteTime __tv_tSwap1 = CFAbsoluteTimeGetCurrent();
+@@ -2522,7 +2525,7 @@
+                 tv315::captures.published();
+             }
+             // If every pixel is identical, leave demand armed for the next change.
+-            unlockAllClientsBlocking();
++            unlockAllClientsBlocking(rect.right != 0);
+             const auto released = tv315::now();
+             tv315::interval(tv315::Lock, waitStart, acquired);
+             tv315::interval(tv315::Mark, acquired, released);
