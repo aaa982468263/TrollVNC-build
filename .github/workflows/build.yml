@@ -46,7 +46,7 @@ jobs:
           echo "8da77e1b0aea594ae46583db6259d89094936cba20026b4c049d48795117cb82  timing-input/TrollVNC-3.15-direct.patch" | shasum -a 256 -c -
           git apply --check timing-input/TrollVNC-3.15-direct.patch
           git apply timing-input/TrollVNC-3.15-direct.patch
-          echo "8fa40d30b789e81fc62232c4f816c935922896f48807b5270b1b8a3c249c71bb  timing-input/TrollVNC-3.15-avc.patch" | shasum -a 256 -c -
+          echo "ed4c78fb2e41395532963c936283d5be4d7567d4162c6ae4a3d74e4e1ac4ba0a  timing-input/TrollVNC-3.15-avc.patch" | shasum -a 256 -c -
           git apply --check timing-input/TrollVNC-3.15-avc.patch
           git apply timing-input/TrollVNC-3.15-avc.patch
           python3 devkit/prepare-timing.py
@@ -78,13 +78,13 @@ jobs:
           FINALPACKAGE=1 gmake clean package
       - name: Inspect package
         run: |
-          cp packages/*.tipa TrollVNC-3.15-avc1.tipa
-          shasum -a 256 TrollVNC-3.15-avc1.tipa
+          cp packages/*.tipa TrollVNC-3.15-avc2.tipa
+          shasum -a 256 TrollVNC-3.15-avc2.tipa
           unzip -q packages/*.tipa -d "$RUNNER_TEMP/inspect"
           cd "$RUNNER_TEMP/inspect/Payload/TrollVNC.app"
           test -d TrollVNCPrefs.bundle
           test -d webclients
-          LC_ALL=C grep -aqF 'TV315:started:avc1' trollvncserver
+          LC_ALL=C grep -aqF 'TV315:started:avc2' trollvncserver
           otool -L trollvncserver | grep VideoToolbox
           LC_ALL=C grep -aqF 'TV315:stopped:' trollvncserver
           for bin in TrollVNC trollvncmanager trollvncserver; do
@@ -97,7 +97,7 @@ jobs:
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: TrollVNC-3.15-avc1
-          path: TrollVNC-3.15-avc1.tipa
+          name: TrollVNC-3.15-avc2
+          path: TrollVNC-3.15-avc2.tipa
           if-no-files-found: error
           retention-days: 3

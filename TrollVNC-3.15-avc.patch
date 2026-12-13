@@ -69,7 +69,8 @@ diff --git a/src/TV315Timing.h b/src/TV315Timing.h
  static Us epoch = 0, elapsed = 0, pending = 0;
  static thread_local Us updateStart = 0;
 @@ -115,7 +126,7 @@
-     if (t < epoch || t - epoch >= 50000000 || probe.fd < 0 ||
+-    if (t < epoch || t - epoch >= 50000000 || probe.fd < 0 ||
++    if (t < epoch || (!video && t - epoch >= 50000000) || probe.fd < 0 ||
          getsockopt(probe.fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &info, &size) ||
          size < offsetof(struct tcp_connection_info, tcpi_txretransmitbytes) + sizeof(info.tcpi_txretransmitbytes)) {
 -        feeding.store(false);
@@ -121,21 +122,23 @@ diff --git a/src/TV315Timing.h b/src/TV315Timing.h
      releaseProbe();
      active.store(false);
      owner = nullptr;
-@@ -188,7 +204,7 @@
+@@ -188,7 +204,9 @@
      if (!active.load() || begin < epoch || begin > end) return;
      if (end - epoch >= limit) {
          elapsed = limit;
 -        feeding.store(false);
++        // Stop recording at the last bucket. AVC still needs the TCP probe until stop.
++        if (video) return;
 +        endPreview();
          releaseProbe();
          active.store(false);
          return;
-@@ -261,20 +277,23 @@
+@@ -261,20 +279,23 @@
              epoch = now();
              sampleSender(epoch);
              active.store(true);
 -            return "TV315:started:feed3";
-+            return "TV315:started:avc1";
++            return "TV315:started:avc2";
          }
          if (owner != cl) return {};
          if (length == 10 && !std::memcmp(cmd + 6, "heat", 4) && active.load()) {
@@ -143,14 +146,14 @@ diff --git a/src/TV315Timing.h b/src/TV315Timing.h
                  + ":" + std::to_string(CaptureBudget::rate);
          }
 -        if (length == 10 && !std::memcmp(cmd + 6, "feed", 4)) {
-+        // avc1 is an explicit offer of RFB encoding 50 for a half-sized preview.
-+        const bool avc = length == 10 && !std::memcmp(cmd + 6, "avc1", 4);
++        // avc2 is an explicit offer of RFB encoding 50 for a half-sized preview.
++        const bool avc = length == 10 && !std::memcmp(cmd + 6, "avc2", 4);
 +        if (avc || (length == 10 && !std::memcmp(cmd + 6, "feed", 4))) {
              if (!active.load() || feeding.load() || probe.fd < 0 || !tv315SingleViewer() ||
                  now() - epoch >= 5000000) return "TV315:unavailable";
 -            return "TV315:feed";
 +            if (avc && !tv315VideoViewer()) return "TV315:unavailable";
-+            return avc ? "TV315:avc1" : "TV315:feed";
++            return avc ? "TV315:avc2" : "TV315:feed";
          }
          if (length == 10 && !std::memcmp(cmd + 6, "stop", 4)) {
 -            feeding.store(false);
@@ -158,19 +161,19 @@ diff --git a/src/TV315Timing.h b/src/TV315Timing.h
              if (active.exchange(false)) {
                  const Us t = now();
                  elapsed = t - epoch;
-@@ -320,9 +339,10 @@
+@@ -320,9 +341,10 @@
      // Serialize with the original update thread. No stats lock held here.
      pthread_mutex_lock(&cl->sendMutex);
      if (cl->ublen == 0 && rfbSendTextChatMessage(cl, (uint32_t)out.size(), out.data()) &&
 -        out == "TV315:feed") {
-+        (out == "TV315:feed" || out == "TV315:avc1")) {
++        (out == "TV315:feed" || out == "TV315:avc2")) {
          std::lock_guard<std::mutex> lk(guard);
          if (active.load() && owner == cl && clients == 1) {
-+            if (out == "TV315:avc1") video = std::make_shared<Encoder>();
++            if (out == "TV315:avc2") video = std::make_shared<Encoder>();
              feedWindow = {};
              captures.preview.store(true);
              feeding.store(true);
-@@ -360,3 +380,58 @@
+@@ -360,3 +382,58 @@
      tv315::record(tv315::Write, t, rc > 0 && len > 0 ? (unsigned)len : 0, rc <= 0);
      return rc;
  }
@@ -391,7 +394,7 @@ new file mode 100644
 +        auto pool = VTCompressionSessionGetPixelBufferPool(session);
 +        CVPixelBufferRef buffer = nullptr;
 +        if (!pool || CVPixelBufferPoolCreatePixelBuffer(nullptr, pool, &buffer) || !buffer) return false;
-+        const bool force = frame % 60 == 0;
++        const bool force = frame == 0;
 +        NSDictionary *options = force ? @{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame : @YES} : nil;
 +        __block id result = nil;
 +        const bool submitted = copyPixels(buffer, src, stride) &&
@@ -437,7 +440,7 @@ diff --git a/devkit/test-avc.mm b/devkit/test-avc.mm
 new file mode 100644
 --- /dev/null
 +++ b/devkit/test-avc.mm
-@@ -0,0 +1,29 @@
+@@ -0,0 +1,32 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +#include "../src/TV315Encoder.h"
 +#include <cassert>
@@ -458,12 +461,15 @@ new file mode 100644
 +            return 0;
 +        }
 +        assert(key && frame.size() > 20 && (frame[4] & 31) == 7);
-+        for (int i = 1; i <= 60; ++i) {
++        for (int i = 1; i <= 120; ++i) {
 +            src[i * 554 + i] = 0xffffffff;
 +            assert(encoder.encode(src.data(), 554, 311, 2216, frame, key));
 +            assert(frame.size() > 5 && (frame[4] & 31) == (key ? 7 : 1));
++            if (i == 1) assert(!key);
 +        }
-+        assert(key);
-+        std::puts("Host AVC, odd height, 61 frames passed.");
++        // Reopening at a new size must produce a self-contained first frame.
++        assert(encoder.encode(src.data(), 552, 309, 2216, frame, key));
++        assert(key && frame.size() > 20 && (frame[4] & 31) == 7);
++        std::puts("Host AVC, 121 frames and resize passed.");
 +    }
 +}
