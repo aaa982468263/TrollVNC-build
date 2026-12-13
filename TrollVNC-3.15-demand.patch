@@ -1,0 +1,304 @@
+diff --git a/src/TV315Demand.h b/src/TV315Demand.h
+new file mode 100644
+--- /dev/null
++++ b/src/TV315Demand.h
+@@ -0,0 +1,94 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#pragma once
++#include <cstdint>
++#include <cstddef>
++#include <cstring>
++
++namespace tv315 {
++// Only the display-link thread touches this object. Network threads publish a
++// sequence number. Finishing a capture never consumes a newer request.
++struct CaptureBudget {
++    uint64_t done = 0;
++    uint64_t ticket = 0;
++    uint64_t last = 0;
++    uint64_t attempt = 0;
++    uint64_t coolSince = 0;
++    unsigned rate = 12;
++    void updateThermal(uint64_t now, unsigned target) {
++        if (target <= rate) {
++            rate = target;
++            coolSince = 0;
++        } else if (!coolSince) {
++            coolSince = now;
++        } else if (now - coolSince >= 15000000) {
++            rate = target;
++            coolSince = 0;
++        }
++    }
++    bool start(uint64_t now, uint64_t requested, bool single, bool busy) {
++        ticket = requested;
++        if (!single) return true;
++        if (busy || (last && requested == done && now - last < 250000)) return false;
++        // Fixed slots keep a 60 Hz display link from rounding 12 fps down to 10.
++        // Never replay unused slots after a stall or a change in thermal state.
++        if (attempt && (now - attempt < 750000 / rate ||
++                        now * rate / 1000000 == attempt * rate / 1000000)) return false;
++        attempt = now;
++        return true;
++    }
++    void published(uint64_t now) {
++        last = now;
++        done = ticket;
++    }
++};
++
++struct Area {
++    int left, top, right, bottom;
++};
++
++// Compare the actual tightly packed BGRA pixels, never a sparse sample.
++// Keep one padded bounding rectangle so a moving scene cannot cause a burst
++// of tiny JPEGs. Both ends are exclusive on the right and bottom.
++static inline Area changedArea(const void *front, const void *back, int w, int h) {
++    const auto *a = static_cast<const unsigned char *>(front);
++    const auto *b = static_cast<const unsigned char *>(back);
++    const size_t pitch = static_cast<size_t>(w) * 4;
++    const Area full{0, 0, w, h};
++    constexpr int step = 64;
++    int first = 0, last = h;
++    auto same = [&](int x, int y, int count) {
++        const size_t offset = static_cast<size_t>(y) * pitch + static_cast<size_t>(x) * 4;
++        return std::memcmp(a + offset, b + offset, static_cast<size_t>(count) * 4) == 0;
++    };
++    while (first < last && same(0, first, w)) ++first;
++    if (first == last) return {0, 0, 0, 0};
++    while (last > first + 1 && same(0, last - 1, w)) --last;
++    int left = w, right = 0;
++    for (int y = first; y < last; ++y) {
++        if (left == 0 && right == w) break;
++        for (int x = 0; x < left; x += step) {
++            if (!same(x, y, w - x < step ? w - x : step)) {
++                left = x;
++                break;
++            }
++        }
++        for (int x = w; x > right; x -= step) {
++            const int count = x < step ? x : step;
++            if (!same(x - count, y, count)) {
++                right = x;
++                break;
++            }
++        }
++    }
++    // Allow for integer rounding in both directions of connection scaling.
++    const auto lo = [](int n) { return n < 64 ? 0 : (n / 64 - 1) * 64; };
++    const auto hi = [](int n, int size) {
++        const int edge = ((n + 63) / 64 + 1) * 64;
++        return edge < size ? edge : size;
++    };
++    const Area r{lo(left), lo(first), hi(right, w), hi(last, h)};
++    const auto pixels = static_cast<uint64_t>(r.right - r.left) * (r.bottom - r.top);
++    if (pixels * 4 >= static_cast<uint64_t>(w) * h * 3) return full;
++    return r;
++}
++} // namespace tv315
+diff --git a/devkit/test-demand.cpp b/devkit/test-demand.cpp
+new file mode 100644
+--- /dev/null
++++ b/devkit/test-demand.cpp
+@@ -0,0 +1,68 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include "../src/TV315Demand.h"
++#include <cassert>
++#include <cstdio>
++#include <random>
++#include <vector>
++
++int main() {
++    tv315::CaptureBudget budget;
++    uint64_t serial = 1;
++    assert(budget.start(1, serial, true, false));
++    ++serial;  // a request arrives during rendering
++    budget.published(5);
++    assert(!budget.start(6, serial, true, true));
++    assert(!budget.start(7, serial, true, false));
++    assert(budget.start(84000, serial, true, false));
++    assert(budget.start(168000, serial, true, false));  // no changed pixels yet
++    budget.published(168009);
++    assert(!budget.start(303000, serial, true, false));
++    assert(budget.start(418009, serial, true, false)); // bounded stale-frame fallback
++    assert(budget.start(418010, serial, false, true));   // other modes bypass
++    tv315::CaptureBudget sim;
++    int captures = 0;
++    for (unsigned i = 0; i < 600; ++i) {
++        const uint64_t now = 1 + i * 1000000ULL / 60;
++        if (!sim.start(now, 1 + i / 5, true, false)) continue;
++        ++captures;
++        sim.published(now);
++    }
++    assert(captures == 120);
++    tv315::CaptureBudget hot;
++    for (unsigned rate : {12u, 6u, 1u}) {
++        hot.updateThermal(1, rate);
++        assert(hot.rate == rate);
++        int trials = 0;
++        tv315::CaptureBudget window;
++        window.updateThermal(1, rate);
++        for (unsigned i = 0; i < 600; ++i) {
++            if (window.start(1 + i * 1000000ULL / 60, i + 1, true, false)) ++trials;
++        }
++        assert(trials == static_cast<int>(rate) * 10);
++    }
++    hot.updateThermal(1000000, 12);
++    hot.updateThermal(15000000, 12);
++    assert(hot.rate == 1);
++    hot.updateThermal(16000000, 12);
++    assert(hot.rate == 12);
++    std::mt19937 rng(315);
++    for (int width : {1, 63, 64, 65, 554, 1104, 2208}) {
++        const int height = width * 9 / 16 + 1;
++        std::vector<uint32_t> a(width * height), b(a);
++        assert(tv315::changedArea(a.data(), b.data(), width, height).right == 0);
++        for (int i = 0; i < 40; ++i) {
++            const int x = i == 0 ? width - 1 : rng() % width;
++            const int y = i == 0 ? height - 1 : rng() % height;
++            b[y * width + x] = 1;
++            const auto r = tv315::changedArea(a.data(), b.data(), width, height);
++            assert(r.left >= 0 && r.top >= 0 && r.right <= width && r.bottom <= height);
++            assert(r.left <= x && r.right > x && r.top <= y && r.bottom > y);
++            if (width >= 1104) assert(r.right - r.left <= 320 && r.bottom - r.top <= 320);
++            b[y * width + x] = 0;
++        }
++        b.front() = b.back() = 1;
++        const auto r = tv315::changedArea(a.data(), b.data(), width, height);
++        assert(!r.left && !r.top && r.right == width && r.bottom == height);
++    }
++    std::puts("demand1: capture gate and changed bounds passed");
++}
+diff --git a/src/TV315Timing.h b/src/TV315Timing.h
+--- a/src/TV315Timing.h
++++ b/src/TV315Timing.h
+@@ -1,6 +1,7 @@
+ // GPL-2.0-only. Diagnostic build for a single local test viewer.
+ #pragma once
+ #include <atomic>
++#include "TV315Demand.h"
+ #include <chrono>
+ #include <cstddef>
+ #include <cstring>
+@@ -54,6 +55,9 @@
+ static std::atomic<bool> active{false};
+ static rfbClientPtr owner = nullptr;
+ static int clients = 0;
++static std::atomic<int> viewers{0};
++static std::atomic<uint64_t> requested{1};
++static CaptureBudget captures; // Main display-link thread only.
+ static Us epoch = 0, elapsed = 0, pending = 0;
+ static thread_local Us updateStart = 0;
+
+@@ -104,6 +108,8 @@
+ static void population(int delta) {
+     std::lock_guard<std::mutex> lk(guard);
+     clients += delta;
++    viewers.store(clients);
++    ++requested;
+     clear(); // Never mix two viewers or carry counters across connections.
+ }
+ static void interval(Stage stage, Us begin, Us end, Us bytes = 0, bool failed = false) {
+@@ -143,6 +149,7 @@
+     if (active.load()) interval(stage, begin, now(), bytes, failed);
+ }
+ static void request(rfbClientPtr, rfbFramebufferUpdateRequestMsg *) {
++    ++requested;
+     if (active.load()) record(Request, now());
+ }
+ static void starting() {
+@@ -183,7 +190,7 @@
+             epoch = now();
+             sampleSender(epoch);
+             active.store(true);
+-            return "TV315:started:send1";
++            return "TV315:started:demand1";
+         }
+         if (owner != cl) return {};
+         if (length == 10 && !std::memcmp(cmd + 6, "stop", 4)) {
+diff --git a/src/ScreenCapturer.mm b/src/ScreenCapturer.mm
+--- a/src/ScreenCapturer.mm
++++ b/src/ScreenCapturer.mm
+@@ -31,6 +31,7 @@
+ #import "Logging.h"
+ #import "ScreenCapturer.h"
+
++extern "C" bool tv315CanCapture();
+ extern "C" unsigned long long tv315BeginCapture();
+ extern "C" void tv315EndCapture(unsigned long long start, bool changed);
+ #import "UIScreen+Private.h"
+@@ -396,6 +397,7 @@
+         return;
+
+     // Update the screen contents into our IOSurface
++    if (!tv315CanCapture()) return;
+     const auto captureStart = tv315BeginCapture();
+     BOOL displayChanged = [self updateDisplay:link];
+     tv315EndCapture(captureStart, displayChanged);
+diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
+--- a/src/trollvncserver.mm
++++ b/src/trollvncserver.mm
+@@ -1972,6 +1972,24 @@
+
+ static std::atomic<int> gInflight(0);
+
++static bool tv315SingleViewer() {
++    return tv315::viewers.load() == 1 && !gAsyncSwapEnabled && gFullscreenThresholdPercent == 0;
++}
++
++extern "C" bool tv315CanCapture() {
++    // No client pointers cross threads. Preserve custom tiling and multi-viewer behavior.
++    const auto now = tv315::now();
++    static uint64_t checkAt = 0;
++    if (now >= checkAt) {
++        const auto state = [NSProcessInfo processInfo].thermalState;
++        tv315::captures.updateThermal(now, state >= NSProcessInfoThermalStateCritical ? 1u :
++                                           state >= NSProcessInfoThermalStateSerious ? 6u : 12u);
++        checkAt = now + 1000000;
++    }
++    return tv315::captures.start(now, tv315::requested.load(), tv315SingleViewer(),
++                                 gInflight.load(std::memory_order_relaxed) > 0);
++}
++
+ // Track encode life-cycle to provide backpressure via inflight counter
+ static void displayHook(rfbClientPtr cl) {
+     (void)cl;
+@@ -1983,6 +2001,9 @@
+     (void)cl;
+     (void)result;
+     tv315::finished(result);
++    // A 10-15 Hz display link has few callbacks. Prepare one frame after a
++    // successful send rather than waiting an extra display cycle each time.
++    if (result && gFpsMax > 0 && gFpsMax <= 15) ++tv315::requested;
+     gInflight.fetch_sub(1, std::memory_order_relaxed);
+ }
+
+@@ -2540,6 +2561,7 @@
+ #endif
+         }
+
++        tv315::captures.published(tv315::now());
+         // Skip dirty detection for this frame after rotation; return early
+         sLastRotQ = rotQ;
+
+@@ -2597,8 +2619,17 @@
+             const auto waitStart = tv315::now();
+             lockAllClientsBlocking();
+             const auto acquired = tv315::now();
+-            swapBuffers();
+-            rfbMarkRectAsModified(gScreen, 0, 0, gWidth, gHeight);
++            tv315::Area rect{0, 0, gWidth, gHeight};
++            if (tv315SingleViewer() && sLastRotQ == rotQ && gBytesPerPixel == 4) {
++                rect = tv315::changedArea(gFrontBuffer, gBackBuffer, gWidth, gHeight);
++            }
++            if (rect.right != 0) {
++                swapBuffers();
++                rfbMarkRectAsModified(gScreen, rect.left, rect.top, rect.right, rect.bottom);
++                sLastRotQ = rotQ;
++                tv315::captures.published(tv315::now());
++            }
++            // If every pixel is identical, leave demand armed for the next change.
+             unlockAllClientsBlocking();
+             const auto released = tv315::now();
+             tv315::interval(tv315::Lock, waitStart, acquired);
