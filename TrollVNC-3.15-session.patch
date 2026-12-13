@@ -227,15 +227,16 @@ diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
  static bool tv315VideoViewer() {
      return !isRepeaterEnabled() && !gCursorEnabled && gBytesPerPixel == 4;
  }
-@@ -1997,6 +1986,7 @@
+@@ -1997,6 +1986,8 @@
  // Display link only. Rebuild the full buffer even when the last preview is static.
  static bool previewStale = false;
  extern "C" bool tv315CanCapture() {
-+    if (!tv315::viewers.load()) return false;
++    // A banner probe is not a request for pixels.
++    if (!tv315::wantsFrames.load() || !tv315::viewers.load()) return false;
      // No client pointers cross threads. Preserve custom tiling and multi-viewer behavior.
      const auto now = tv315::now();
      if (!tv315::captures.start(now, tv315::requested.load(), tv315SingleViewer(),
-@@ -4002,7 +3992,6 @@
+@@ -4002,7 +3993,6 @@
 
  #pragma mark - Client Handlers
 
@@ -243,7 +244,7 @@ diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
  static BOOL gIsClipboardStarted = NO;
 
  #if !TARGET_OS_SIMULATOR
-@@ -4033,18 +4022,12 @@
+@@ -4033,18 +4023,12 @@
          }
      }
 
@@ -263,7 +264,7 @@ diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
 
      if (gIsClipboardStarted && gClientCount == 0) {
          [[ClipboardManager sharedManager] stop];
-@@ -4139,13 +4122,6 @@
+@@ -4139,13 +4123,6 @@
 
      // Notify client connected
      tvPublishClientConnectedNotif(host);
@@ -277,7 +278,7 @@ diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
 
      if (gClipboardEnabled && !gIsClipboardStarted && gClientCount > 0) {
          gIsClipboardStarted = YES;
-@@ -4397,16 +4373,22 @@
+@@ -4397,16 +4374,22 @@
      }
  }
 
@@ -309,16 +310,16 @@ diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
  }
 
  static void prepareBulletinManager(void) {
-@@ -4548,7 +4530,7 @@
+@@ -4548,7 +4531,7 @@
      gScreen->frameBuffer = (char *)gFrontBuffer;
 
      // Desktop name
 -    gScreen->desktopName = strdup([[gDesktopName stringByAppendingString:@" [quad2] [TV315:avc3]"] UTF8String]);
-+    gScreen->desktopName = strdup([[gDesktopName stringByAppendingString:@" [session1] [TV315:avc3]"] UTF8String]);
++    gScreen->desktopName = strdup([[gDesktopName stringByAppendingString:@" [live1] [TV315:live] [TV315:avc3]"] UTF8String]);
 
      // Server ports
      gScreen->port = gPort;
-@@ -5125,7 +5107,6 @@
+@@ -5125,7 +5108,6 @@
 
          prepareBulletinManager();
          prepareClipboardManager();
@@ -326,11 +327,138 @@ diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
 
          initializeTilingOrReset();
          initializeAndRunRfbServer();
+diff --git a/src/TV315Timing.h b/src/TV315Timing.h
+--- a/src/TV315Timing.h
++++ b/src/TV315Timing.h
+@@ -66,6 +66,7 @@
+ static int clients = 0;
+ static std::atomic<int> viewers{0};
+ static std::atomic<uint64_t> requested{1};
++static std::atomic<bool> wantsFrames{false};
+ static CaptureBudget captures; // Main display-link thread only.
+ static std::atomic<bool> feeding{false};
+ static FeedWindow feedWindow;
+@@ -138,11 +139,11 @@
+         s.requestNo = probe.requests;
+     }
+ }
+-// Reuse the measurement socket. Only the display link checks for room.
++// Only the display link checks for room, even when timing is disabled.
+ // No encoder or sender work is queued while a previous frame is outstanding.
+ static bool feedReady(Us t) {
+     std::lock_guard<std::mutex> lk(guard);
+-    if (!feeding.load() || !active.load()) return false;
++    if (!feeding.load()) return false;
+     struct tcp_connection_info info{};
+     socklen_t size = sizeof(info);
+     if (t < epoch || (!video && t - epoch >= 50000000) || probe.fd < 0 ||
+@@ -167,7 +168,7 @@
+     pthread_mutex_lock(&cl->updateMutex);
+     {
+         std::lock_guard<std::mutex> lk(guard);
+-        if (feeding.load() && active.load() && feedFrameEpoch == epoch && owner == cl && clients == 1) {
++        if (feeding.load() && feedFrameEpoch == epoch && owner == cl && clients == 1) {
+             if (video) endPreview();
+             else {
+                 sraRgnOr(cl->requestedRegion, cl->modifiedRegion);
+@@ -181,7 +182,7 @@
+ // session. Bypass the second resample and wake the normal encoder only on changes.
+ static void publishPreview(rfbClientPtr cl, const vImage_Buffer &small) {
+     std::lock_guard<std::mutex> lk(guard);
+-    if (!feeding.load() || !active.load() || feedFrameEpoch != epoch || owner != cl || clients != 1)
++    if (!feeding.load() || feedFrameEpoch != epoch || owner != cl || clients != 1)
+         return;
+     const auto s = cl->scaledScreen;
+     if (!s || s == cl->screen || !s->frameBuffer || s->bitsPerPixel != 32 ||
+@@ -208,14 +209,14 @@
+ static void clear() {
+     endPreview();
+     releaseProbe();
+-    active.store(false);
++    if (active.exchange(false) || elapsed) std::memset(buckets, 0, sizeof(buckets));
+     owner = nullptr;
+     epoch = elapsed = pending = 0;
+-    std::memset(buckets, 0, sizeof(buckets));
+ }
+ static void population(int delta) {
+     std::lock_guard<std::mutex> lk(guard);
+     clients += delta;
++    if (!clients) wantsFrames.store(false);
+     viewers.store(clients);
+     ++requested;
+     setRate(0);
+@@ -262,11 +263,12 @@
+ }
+ static void request(rfbClientPtr, rfbFramebufferUpdateRequestMsg *) {
+     ++requested;
++    wantsFrames.store(true);
+     if (active.load()) record(Request, now());
+ }
+ static void starting() {
++    if (!active.load()) return;
+     updateStart = now();
+-    if (!active.load()) return;
+     std::lock_guard<std::mutex> lk(guard);
+     if (!active.load() || updateStart < epoch || updateStart - epoch >= limit) return;
+     probe.afterUpdate = 0;
+@@ -301,12 +303,18 @@
+             setRate(hz);
+             return reply;
+         }
+-        if (length == 11 && !std::memcmp(cmd + 6, "start", 5)) {
++        // Normal AVC has no timing session. Keep only the socket for backpressure.
++        const bool live = length == 10 && !std::memcmp(cmd + 6, "live", 4);
++        if (live || (length == 11 && !std::memcmp(cmd + 6, "start", 5))) {
++            if (live && (owner || !linkedRate || !tv315SingleViewer() || !tv315VideoViewer()))
++                return "TV315:unavailable";
+             if (owner) return {};
+             clear();
++            probe.fd = fcntl(cl->sock, F_DUPFD_CLOEXEC, 0);
++            if (live && probe.fd < 0) return "TV315:unavailable";
+             owner = cl;
+-            probe.fd = fcntl(cl->sock, F_DUPFD_CLOEXEC, 0);
+             epoch = now();
++            if (live) return "TV315:live";
+             sampleSender(epoch);
+             active.store(true);
+             return "TV315:started:avc3";
+@@ -332,7 +340,7 @@
+                 if (elapsed > limit) elapsed = limit;
+                 sampleSender(t);
+                 releaseProbe();
+-            }
++            } else if (probe.fd >= 0) clear(); // Untimed preview can restart on this connection.
+             return "TV315:stopped:" + std::to_string(elapsed);
+         }
+         if (active.load() || length != 9) return {};
+@@ -371,10 +379,10 @@
+     // Serialize with the original update thread. No stats lock held here.
+     pthread_mutex_lock(&cl->sendMutex);
+     if (cl->ublen == 0 && rfbSendTextChatMessage(cl, (uint32_t)out.size(), out.data()) &&
+-        (out == "TV315:feed" || out == "TV315:avc3")) {
++        (out == "TV315:feed" || out == "TV315:avc3" || out == "TV315:live")) {
+         std::lock_guard<std::mutex> lk(guard);
+-        if (active.load() && owner == cl && clients == 1) {
+-            if (out == "TV315:avc3") video = std::make_shared<Encoder>();
++        if (probe.fd >= 0 && owner == cl && clients == 1) {
++            if (out != "TV315:feed") video = std::make_shared<Encoder>();
+             feedWindow = {};
+             captures.preview.store(true);
+             feeding.store(true);
+@@ -421,7 +429,7 @@
+     unsigned hz = defaultRate;
+     if (feeding.load()) {
+         std::lock_guard<std::mutex> lk(guard);
+-        if (video && videoReady && active.load() && owner == cl && clients == 1) {
++        if (video && videoReady && owner == cl && clients == 1) {
+             enc = video;
+             if (linkedRate) hz = linkedRate;
+             videoReady = false;
 diff --git a/devkit/test-session.mm b/devkit/test-session.mm
 new file mode 100644
 --- /dev/null
 +++ b/devkit/test-session.mm
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,270 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +// Test the production callbacks with a deterministic main queue and mock display link.
 +#import <Foundation/Foundation.h>
@@ -339,6 +467,13 @@ new file mode 100644
 +#include <cassert>
 +#include <cstdio>
 +#include <mutex>
++#include <memory>
++#include <string>
++#include <chrono>
++#include <unistd.h>
++#include <fcntl.h>
++#include <sys/socket.h>
++#include <pthread.h>
 +
 +static dispatch_block_t queued;
 +static void enqueue(dispatch_queue_t queue, dispatch_block_t fn) {
@@ -346,17 +481,43 @@ new file mode 100644
 +    queued = [fn copy];
 +}
 +static void tv315DisplayRate(unsigned);
-+namespace tv315 {
-+static std::mutex guard;
-+static int clients;
-+static std::atomic<int> viewers;
-+static std::atomic<uint64_t> requested;
-+static CaptureBudget captures;
-+static void clear() {}
-+#define dispatch_async enqueue
-+#include "session-timing.inc"
-+#undef dispatch_async
++static bool tv315SingleViewer();
++static bool videoAllowed = true;
++static bool tv315VideoViewer() { return videoAllowed; }
++static unsigned tv315RateLimit() { return 0; }
++
++struct Client { int sock, ublen; pthread_mutex_t sendMutex; };
++using rfbClientPtr = Client *;
++struct rfbFramebufferUpdateRequestMsg {};
++static constexpr size_t rfbTextMaxSize = 4096;
++static std::string reply;
++static bool rfbSendTextChatMessage(Client *, uint32_t n, const char *s) {
++    reply.assign(s, n);
++    return true;
 +}
++struct TestInfo {
++    uint32_t tcpi_snd_sbbytes, tcpi_snd_wnd, tcpi_flags, tcpi_rttcur;
++    uint64_t tcpi_txretransmitbytes;
++};
++static int polls;
++static bool blocked;
++static int room(int fd, TestInfo *info, socklen_t *n) {
++    assert(fd >= 0 && fcntl(fd, F_GETFD) >= 0 && *n == sizeof(*info));
++    ++polls;
++    info->tcpi_snd_wnd = blocked ? 0 : 1000;
++    return 0;
++}
++#ifndef TCPCI_FLAG_LOSSRECOVERY
++#define TCPCI_FLAG_LOSSRECOVERY 1
++#endif
++namespace tv315 { struct Encoder {}; }
++#define dispatch_async enqueue
++#define tcp_connection_info TestInfo
++#define getsockopt(fd, layer, option, data, size) room(fd, data, size)
++#include "session-timing.inc"
++#undef getsockopt
++#undef tcp_connection_info
++#undef dispatch_async
 +
 +static int links;
 +struct TestRange { float minimum, maximum, preferred; };
@@ -392,6 +553,7 @@ new file mode 100644
 +    static ScreenCapturer *one = [ScreenCapturer new];
 +    return one;
 +}
++- (void)forceNextFrameUpdate { sDirtyFrameCount = 0; }
 +- (void)onDisplayLink:(TestLink *)sender {
 +    assert(mDisplayLink && mFrameHandler && sender == mDisplayLink);
 +    mFrameHandler(mFrame, 0);
@@ -413,6 +575,8 @@ new file mode 100644
 +#undef CADisplayLink
 +@end
 +#include "session-apply.inc"
++static std::atomic<int> gInflight;
++#include "session-gate.inc"
 +
 +static void drain() {
 +    dispatch_block_t run = queued;
@@ -439,6 +603,100 @@ new file mode 100644
 +    return valid;
 +}
 +
++static void checkLive() {
++    using namespace tv315;
++    Client device{open("/dev/null", O_RDONLY), 0, PTHREAD_MUTEX_INITIALIZER};
++    auto ask = [&](std::string msg) {
++        reply.clear();
++        command(&device, (int)msg.size(), msg.data());
++        return reply;
++    };
++    assert(device.sock >= 0);
++    for (int i = 0; i < 20; ++i) {
++        population(1);
++        drain();
++        for (int j = 0; j < 120; ++j) assert(!tv315CanCapture());
++        population(-1);
++        drain();
++    }
++    population(1);
++    drain();
++    assert(ask("TV315:live") == "TV315:unavailable");
++    assert(ask("TV315:r12") == "TV315:r12");
++    drain();
++    assert(!tv315CanCapture());
++    request(&device, nullptr);
++    assert(tv315CanCapture());
++    videoAllowed = false;
++    assert(ask("TV315:live") == "TV315:unavailable");
++    videoAllowed = true;
++    const auto sock = device.sock;
++    device.sock = -1;
++    assert(ask("TV315:live") == "TV315:unavailable");
++    device.sock = sock;
++    assert(!owner && !video && probe.fd < 0);
++    auto play = [&]() {
++        assert(ask("TV315:live") == "TV315:live");
++        assert(!active && feeding && video && owner == &device && probe.fd >= 0);
++        assert(ask("TV315:live") == "TV315:unavailable");
++        assert(ask("TV315:000").empty() && ask("TV315:heat").empty());
++    };
++    auto stop = [&]() {
++        int duplicate = probe.fd;
++        assert(ask("TV315:stop") == "TV315:stopped:0");
++        assert(!active && !feeding && !video && !owner && probe.fd < 0);
++        assert(fcntl(duplicate, F_GETFD) < 0 && fcntl(device.sock, F_GETFD) >= 0);
++        assert(ask("TV315:000").empty());
++    };
++    auto frame = [&](unsigned i) {
++        request(&device, nullptr);
++        assert(feedReady(epoch + 1000000ULL * i / 12));
++        assert(feedFrameEpoch == epoch);
++        record(Capture, now());
++        starting();
++        finished(1);
++    };
++    play();
++    for (unsigned i = 0; i < 7200; ++i) frame(i);
++    assert(polls == 7200 && !probe.requests && !updateStart);
++    for (const auto &b : buckets) assert(!b.sender.samples && !b.samples[Capture].count);
++    stop();
++    play();
++    blocked = true;
++    assert(!feedReady(epoch));
++    blocked = false;
++    assert(feedReady(epoch + 100000));
++    stop();
++    polls = 0;
++    assert(ask("TV315:start") == "TV315:started:avc3");
++    assert(ask("TV315:avc3") == "TV315:avc3");
++    assert(active && feeding && video);
++    for (unsigned i = 0; i < 7200; ++i) frame(i);
++    assert(polls == 28801 && probe.requests == 7200 && !updateStart);
++    assert(ask("TV315:stop").starts_with("TV315:stopped:"));
++    assert(ask("TV315:000").starts_with("TV315:0:"));
++    assert(ask("TV315:live") == "TV315:unavailable");
++    assert(ask("TV315:start").empty());
++    population(-1);
++    population(1);
++    drain();
++    assert(!tv315CanCapture());
++    assert(ask("TV315:r12") == "TV315:r12");
++    drain();
++    play();
++    population(1);
++    drain();
++    assert(!video && !feeding && !owner && probe.fd < 0);
++    assert(ask("TV315:live").empty());
++    population(-1);
++    population(-1);
++    drain();
++    assert(!tv315CanCapture());
++    close(device.sock);
++    pthread_mutex_destroy(&device.sendMutex);
++    std::puts("live: 20 probes x 120 ticks skipped; 7200 frames, sender polls 28801 to 7200; restart, stop, diagnostic checks passed");
++}
++
 +int main() {
 +    @autoreleasepool {
 +        using namespace tv315;
@@ -446,6 +704,7 @@ new file mode 100644
 +        for (int n = 1, count = 3; n <= 10; ++n, count *= 3)
 +            for (int i = 0; i < count; ++i) @autoreleasepool { tested += trial(i, n); }
 +        assert(tested == 9799);
++        checkLive();
 +        auto screen = [ScreenCapturer sharedCapturer];
 +        population(1);
 +        setRate(20);
