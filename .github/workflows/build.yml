@@ -1,4 +1,4 @@
-name: Build TrollVNC 3.15 four-column area scale trial
+name: Build TrollVNC 3.15 coalesced capture session trial
 on:
   push:
     branches: [codex/timing-315]
@@ -70,6 +70,15 @@ jobs:
             xcrun --sdk macosx clang++ -std=c++20 "$mode" -I"$RUNNER_TEMP" devkit/test-area.cpp -framework Accelerate -o "$RUNNER_TEMP/bench-area"
             "$RUNNER_TEMP/bench-area" bench
           done
+          echo "cf37d0be523969c395086d38c3e04c6e7cfcd1c50f212e2e4e0c9a1841cd885c  timing-input/TrollVNC-3.15-session.patch" | shasum -a 256 -c -
+          git apply --check timing-input/TrollVNC-3.15-session.patch
+          git apply timing-input/TrollVNC-3.15-session.patch
+          sed -n '/^static unsigned linkedRate =/,/^}/p; /^static void population(int delta)/,/^}/p' src/TV315Timing.h > "$RUNNER_TEMP/session-timing.inc"
+          sed -n '/^- (void)startCaptureWithFrameHandler:/,/^- (void)setStatsLogWindowSeconds:/{ /setStatsLogWindowSeconds:/!p; }' src/ScreenCapturer.mm > "$RUNNER_TEMP/session-link.inc"
+          sed -n '/^static void tv315DisplayRate(unsigned hz) {/,/^}/p' src/trollvncserver.mm > "$RUNNER_TEMP/session-apply.inc"
+          if grep -E 'gIsCaptureStarted|gFrameHandler|prepareScreenCapturer' src/trollvncserver.mm; then exit 1; fi
+          xcrun --sdk macosx clang++ -std=c++20 -fobjc-arc -Wall -Wextra -Werror -I"$RUNNER_TEMP" -fsanitize=address,undefined devkit/test-session.mm -framework Accelerate -framework Foundation -framework CoreVideo -o "$RUNNER_TEMP/test-session"
+          "$RUNNER_TEMP/test-session"
           python3 devkit/prepare-timing.py
           echo "7b53972121260e3e1542fc6f74454c129f47a5621d51888295cca1e14572c7a5  lib/libvnc315.a" | shasum -a 256 -c -
           if grep -E 'coolSince|updateThermal|NSProcessInfoThermalState(Serious|Critical)' src/TV315Demand.h src/TV315Timing.h src/trollvncserver.mm; then exit 1; fi
@@ -99,15 +108,15 @@ jobs:
           FINALPACKAGE=1 gmake clean package
       - name: Inspect package
         run: |
-          cp packages/*.tipa TrollVNC-3.15-quad2.tipa
-          shasum -a 256 TrollVNC-3.15-quad2.tipa
+          cp packages/*.tipa TrollVNC-3.15-session1.tipa
+          shasum -a 256 TrollVNC-3.15-session1.tipa
           unzip -q packages/*.tipa -d "$RUNNER_TEMP/inspect"
           cd "$RUNNER_TEMP/inspect/Payload/TrollVNC.app"
           test -d TrollVNCPrefs.bundle
           test -d webclients
           LC_ALL=C grep -aqF 'TV315:started:avc3' trollvncserver
           if LC_ALL=C grep -aqF 'TV315:tc1' trollvncserver; then exit 1; fi
-          LC_ALL=C grep -aqF '[quad2] [TV315:avc3]' trollvncserver
+          LC_ALL=C grep -aqF '[session1] [TV315:avc3]' trollvncserver
           otool -L trollvncserver | grep VideoToolbox
           LC_ALL=C grep -aqF 'TV315:stopped:' trollvncserver
           for bin in TrollVNC trollvncmanager trollvncserver; do
@@ -120,7 +129,7 @@ jobs:
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: TrollVNC-3.15-quad2
-          path: TrollVNC-3.15-quad2.tipa
+          name: TrollVNC-3.15-session1
+          path: TrollVNC-3.15-session1.tipa
           if-no-files-found: error
           retention-days: 3

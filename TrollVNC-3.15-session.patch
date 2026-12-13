@@ -1,0 +1,472 @@
+diff --git a/src/ScreenCapturer.h b/src/ScreenCapturer.h
+--- a/src/ScreenCapturer.h
++++ b/src/ScreenCapturer.h
+@@ -42,16 +42,12 @@
+  */
+ @property(nonatomic, strong, readonly) NSDictionary *renderProperties;
+
+-// The caller must not retain or write to the frame.
+-- (void)startCaptureWithFrameHandler:(TV315FrameHandler)frameHandler;
++// Main thread only. Updating the rate reuses the current display link.
++- (void)startCaptureWithFrameHandler:(TV315FrameHandler)frameHandler
++                            minimum:(NSInteger)minimum
++                          preferred:(NSInteger)preferred
++                            maximum:(NSInteger)maximum;
+ - (void)endCapture;
+-
+-/**
+- Set preferred frame rate range for the CADisplayLink driving capture.
+- Pass 0 to any of the arguments to leave it unspecified (system default).
+- On iOS 15+, preferredFrameRateRange will be used; on iOS 14, preferredFramesPerSecond uses maxFps.
+- */
+-- (void)setPreferredFrameRateWithMin:(NSInteger)minFps preferred:(NSInteger)preferredFps max:(NSInteger)maxFps;
+
+ /**
+  Configure the logging window used for average capture FPS reporting (DEBUG only).
+diff --git a/src/ScreenCapturer.mm b/src/ScreenCapturer.mm
+--- a/src/ScreenCapturer.mm
++++ b/src/ScreenCapturer.mm
+@@ -51,9 +51,6 @@
+     CVPixelBufferRef mFrame;
+     CADisplayLink *mDisplayLink;
+     TV315FrameHandler mFrameHandler;
+-    NSInteger mMinFps;
+-    NSInteger mPreferredFps;
+-    NSInteger mMaxFps;
+     // Stats configuration (effective in DEBUG only)
+     NSTimeInterval mStatsWindowSeconds; // average FPS logging window
+     double mInstFpsAlpha;               // EMA smoothing factor for instantaneous FPS
+@@ -128,9 +125,6 @@
+
+     mDisplayLink = nil;
+     mFrameHandler = NULL;
+-    mMinFps = 0;
+-    mPreferredFps = 0;
+-    mMaxFps = 0;
+     mStatsWindowSeconds = 0.0;
+     mInstFpsAlpha = 0.0;
+
+@@ -243,118 +237,38 @@
+     return mRenderProperties;
+ }
+
+-- (void)startCaptureWithFrameHandler:(TV315FrameHandler)frameHandler {
+-    // Store/replace handler
++- (void)startCaptureWithFrameHandler:(TV315FrameHandler)frameHandler
++                            minimum:(NSInteger)minimum
++                          preferred:(NSInteger)preferred
++                            maximum:(NSInteger)maximum {
++    NSAssert([NSThread isMainThread], @"Capture must run on the main thread");
+     mFrameHandler = [frameHandler copy];
+-
+-    if (mDisplayLink) {
+-        // Already running; nothing else to do
+-        return;
+-    }
+-
+-    // Create display link on main run loop
+-    void (^startBlock)(void) = ^{
++    if (!mDisplayLink) {
+         mDisplayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onDisplayLink:)];
+-
+-#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 150000
+-        if (@available(iOS 15, *)) {
+-            if ([mDisplayLink respondsToSelector:@selector(setPreferredFrameRateRange:)]) {
+-                CAFrameRateRange range;
+-                range.minimum = (mMinFps > 0) ? mMinFps : 0.0;
+-                range.maximum = (mMaxFps > 0) ? mMaxFps : 0.0;
+-                range.preferred = (mPreferredFps > 0) ? mPreferredFps : 0.0;
+-                mDisplayLink.preferredFrameRateRange = range;
+-            } else {
+-                NSInteger setFps = (mMaxFps > 0) ? mMaxFps : mPreferredFps;
+-                if ([mDisplayLink respondsToSelector:@selector(setPreferredFramesPerSecond:)])
+-                    mDisplayLink.preferredFramesPerSecond = (int)setFps; // 0 uses native/system default
+-            }
+-        } else {
+-#endif
+-            // iOS 14 fallback: use preferredFramesPerSecond; choose max in the provided range
+-            NSInteger setFps = (mMaxFps > 0) ? mMaxFps : mPreferredFps;
+-            if ([mDisplayLink respondsToSelector:@selector(setPreferredFramesPerSecond:)])
+-                mDisplayLink.preferredFramesPerSecond = (int)setFps; // 0 uses native/system default
+-#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 150000
+-        }
+-#endif
+-
+         [mDisplayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+-    };
+-
+-    if ([NSThread isMainThread]) {
+-        startBlock();
++    }
++    minimum = MAX(0, minimum);
++    maximum = MAX(0, maximum);
++    if (preferred <= 0) preferred = maximum ? maximum : minimum;
++    if (@available(iOS 15, *)) {
++        CAFrameRateRange range;
++        range.minimum = minimum;
++        range.maximum = maximum;
++        range.preferred = preferred;
++        mDisplayLink.preferredFrameRateRange = range;
+     } else {
+-        dispatch_async(dispatch_get_main_queue(), startBlock);
++        mDisplayLink.preferredFramesPerSecond = maximum ? maximum : preferred;
+     }
+ }
+
+ - (void)endCapture {
+-    void (^stopBlock)(void) = ^{
+-        if (mDisplayLink) {
+-            [mDisplayLink invalidate];
+-            mDisplayLink = nil;
+-        }
+-        mFrameHandler = nil;
+-        if (mFrame) CVPixelBufferRelease(mFrame);
+-        mFrame = nullptr;
+-        sDirtyFrameCount = 0;
+-    };
+-
+-    if ([NSThread isMainThread]) {
+-        stopBlock();
+-    } else {
+-        dispatch_async(dispatch_get_main_queue(), stopBlock);
+-    }
+-}
+-
+-- (void)setPreferredFrameRateWithMin:(NSInteger)minFps preferred:(NSInteger)preferredFps max:(NSInteger)maxFps {
+-    // Normalize: if preferred is 0, but max/min provided, pick a reasonable default
+-    mMinFps = MAX(0, minFps);
+-    mMaxFps = MAX(0, maxFps);
+-    mPreferredFps = MAX(0, preferredFps);
+-
+-    if (mPreferredFps == 0) {
+-        if (mMaxFps > 0)
+-            mPreferredFps = mMaxFps;
+-        else if (mMinFps > 0)
+-            mPreferredFps = mMinFps;
+-        else
+-            mPreferredFps = 0;
+-    }
+-
+-    // If display link is already running, update it on main thread
+-    if (mDisplayLink) {
+-        void (^applyBlock)(void) = ^{
+-#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 150000
+-            if (@available(iOS 15, *)) {
+-                if ([mDisplayLink respondsToSelector:@selector(setPreferredFrameRateRange:)]) {
+-                    CAFrameRateRange range;
+-                    range.minimum = (mMinFps > 0) ? mMinFps : 0.0;
+-                    range.maximum = (mMaxFps > 0) ? mMaxFps : 0.0;
+-                    range.preferred = (mPreferredFps > 0) ? mPreferredFps : 0.0;
+-                    mDisplayLink.preferredFrameRateRange = range;
+-                } else {
+-                    NSInteger setFps = (mMaxFps > 0) ? mMaxFps : mPreferredFps;
+-                    if ([mDisplayLink respondsToSelector:@selector(setPreferredFramesPerSecond:)])
+-                        mDisplayLink.preferredFramesPerSecond = (int)setFps; // 0 means system default
+-                }
+-            } else {
+-#endif
+-                // iOS 14 path: only preferredFramesPerSecond is available, use max/preferred
+-                NSInteger setFps = (mMaxFps > 0) ? mMaxFps : mPreferredFps;
+-                if ([mDisplayLink respondsToSelector:@selector(setPreferredFramesPerSecond:)])
+-                    mDisplayLink.preferredFramesPerSecond = (int)setFps; // 0 means system default
+-#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 150000
+-            }
+-#endif
+-        };
+-
+-        if ([NSThread isMainThread])
+-            applyBlock();
+-        else
+-            dispatch_async(dispatch_get_main_queue(), applyBlock);
+-    }
++    NSAssert([NSThread isMainThread], @"Capture must run on the main thread");
++    [mDisplayLink invalidate];
++    mDisplayLink = nil;
++    mFrameHandler = nil;
++    if (mFrame) CVPixelBufferRelease(mFrame);
++    mFrame = nullptr;
++    sDirtyFrameCount = 0;
+ }
+
+ - (void)setStatsLogWindowSeconds:(NSTimeInterval)seconds {
+@@ -370,7 +284,8 @@
+ }
+
+ - (void)forceNextFrameUpdate {
+-    sDirtyFrameCount = 0; // Force next frame to be treated as dirty
++    if ([NSThread isMainThread]) sDirtyFrameCount = 0;
++    else dispatch_async(dispatch_get_main_queue(), ^{ sDirtyFrameCount = 0; });
+ }
+
+ #pragma mark - Private Methods
+diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
+--- a/src/trollvncserver.mm
++++ b/src/trollvncserver.mm
+@@ -1550,7 +1550,6 @@
+ #pragma mark - Display
+
+ static rfbScreenInfoPtr gScreen = NULL;
+-static TV315FrameHandler gFrameHandler = nil;
+
+ static int gWidth = 0;
+ static int gHeight = 0;
+@@ -1976,16 +1975,6 @@
+     return (unsigned)gFpsMax; // Zero means unspecified. Never overwrite the saved preference.
+ }
+
+-static void tv315DisplayRate(unsigned hz) {
+-    if (!hz && !gFpsMin && !gFpsPref && !gFpsMax &&
+-        (!tv315::viewers.load() || tv315SingleViewer()))
+-        hz = tv315::defaultRate;
+-    const int fps = (int)tv315::cadence(hz);
+-    [[ScreenCapturer sharedCapturer] setPreferredFrameRateWithMin:(fps ? fps : gFpsMin)
+-                                                      preferred:(fps ? fps : gFpsPref)
+-                                                            max:(fps ? fps : gFpsMax)];
+-}
+-
+ static bool tv315VideoViewer() {
+     return !isRepeaterEnabled() && !gCursorEnabled && gBytesPerPixel == 4;
+ }
+@@ -1997,6 +1986,7 @@
+ // Display link only. Rebuild the full buffer even when the last preview is static.
+ static bool previewStale = false;
+ extern "C" bool tv315CanCapture() {
++    if (!tv315::viewers.load()) return false;
+     // No client pointers cross threads. Preserve custom tiling and multi-viewer behavior.
+     const auto now = tv315::now();
+     if (!tv315::captures.start(now, tv315::requested.load(), tv315SingleViewer(),
+@@ -4002,7 +3992,6 @@
+
+ #pragma mark - Client Handlers
+
+-static BOOL gIsCaptureStarted = NO;
+ static BOOL gIsClipboardStarted = NO;
+
+ #if !TARGET_OS_SIMULATOR
+@@ -4033,18 +4022,12 @@
+         }
+     }
+
+-    // Decrement client count and stop capture if this was the last client.
++    // Capture follows the viewer count published by population().
+     if (gClientCount > 0)
+         gClientCount--;
+
+     NSString *host = (cl && cl->host) ? [NSString stringWithUTF8String:cl->host] : @"";
+     TVLog(@"Client %@ disconnected, active clients=%d", host, gClientCount);
+-
+-    if (gIsCaptureStarted && gClientCount == 0) {
+-        [[ScreenCapturer sharedCapturer] endCapture];
+-        gIsCaptureStarted = NO;
+-        TVLog(@"No clients remaining; screen capture stopped.");
+-    }
+
+     if (gIsClipboardStarted && gClientCount == 0) {
+         [[ClipboardManager sharedManager] stop];
+@@ -4139,13 +4122,6 @@
+
+     // Notify client connected
+     tvPublishClientConnectedNotif(host);
+-
+-    if (!gIsCaptureStarted && gClientCount > 0 && gFrameHandler) {
+-        // Start capture when entering non-zero client population.
+-        gIsCaptureStarted = YES;
+-        [[ScreenCapturer sharedCapturer] startCaptureWithFrameHandler:gFrameHandler];
+-        TVLog(@"Screen capture started (clients=%d).", gClientCount);
+-    }
+
+     if (gClipboardEnabled && !gIsClipboardStarted && gClientCount > 0) {
+         gIsClipboardStarted = YES;
+@@ -4397,16 +4373,22 @@
+     }
+ }
+
+-static void prepareScreenCapturer(void) {
+-    // Apply preferred frame rate (if provided)
+-    if (gFpsMin > 0 || gFpsPref > 0 || gFpsMax > 0) {
+-        TVLog(@"Applying preferred FPS to ScreenCapturer: min=%d pref=%d max=%d", gFpsMin, gFpsPref, gFpsMax);
+-        [[ScreenCapturer sharedCapturer] setPreferredFrameRateWithMin:gFpsMin preferred:gFpsPref max:gFpsMax];
+-    }
+-
+-    gFrameHandler = ^(CVPixelBufferRef frame, unsigned long long started) {
++// setRate already queues a single main-thread update on every population change.
++// Decide from the latest viewer count here, never from a stale connect/disconnect event.
++static void tv315DisplayRate(unsigned hz) {
++    ScreenCapturer *capture = [ScreenCapturer sharedCapturer];
++    if (!tv315::viewers.load()) {
++        [capture endCapture];
++        return;
++    }
++    if (!hz && !gFpsMin && !gFpsPref && !gFpsMax && tv315SingleViewer())
++        hz = tv315::defaultRate;
++    const int fps = (int)tv315::cadence(hz);
++    [capture startCaptureWithFrameHandler:^(CVPixelBufferRef frame, unsigned long long started) {
+         handleFramebuffer(frame, started);
+-    };
++    } minimum:(fps ? fps : gFpsMin)
++      preferred:(fps ? fps : gFpsPref)
++        maximum:(fps ? fps : gFpsMax)];
+ }
+
+ static void prepareBulletinManager(void) {
+@@ -4548,7 +4530,7 @@
+     gScreen->frameBuffer = (char *)gFrontBuffer;
+
+     // Desktop name
+-    gScreen->desktopName = strdup([[gDesktopName stringByAppendingString:@" [quad2] [TV315:avc3]"] UTF8String]);
++    gScreen->desktopName = strdup([[gDesktopName stringByAppendingString:@" [session1] [TV315:avc3]"] UTF8String]);
+
+     // Server ports
+     gScreen->port = gPort;
+@@ -5125,7 +5107,6 @@
+
+         prepareBulletinManager();
+         prepareClipboardManager();
+-        prepareScreenCapturer();
+
+         initializeTilingOrReset();
+         initializeAndRunRfbServer();
+diff --git a/devkit/test-session.mm b/devkit/test-session.mm
+new file mode 100644
+--- /dev/null
++++ b/devkit/test-session.mm
+@@ -0,0 +1,139 @@
++// SPDX-License-Identifier: GPL-2.0-only
++// Test the production callbacks with a deterministic main queue and mock display link.
++#import <Foundation/Foundation.h>
++#import <CoreVideo/CoreVideo.h>
++#include "../src/TV315Demand.h"
++#include <cassert>
++#include <cstdio>
++#include <mutex>
++
++static dispatch_block_t queued;
++static void enqueue(dispatch_queue_t queue, dispatch_block_t fn) {
++    assert(queue == dispatch_get_main_queue() && !queued);
++    queued = [fn copy];
++}
++static void tv315DisplayRate(unsigned);
++namespace tv315 {
++static std::mutex guard;
++static int clients;
++static std::atomic<int> viewers;
++static std::atomic<uint64_t> requested;
++static CaptureBudget captures;
++static void clear() {}
++#define dispatch_async enqueue
++#include "session-timing.inc"
++#undef dispatch_async
++}
++
++static int links;
++struct TestRange { float minimum, maximum, preferred; };
++@interface TestLink : NSObject
++@property(nonatomic) TestRange preferredFrameRateRange;
++@property(nonatomic) NSInteger preferredFramesPerSecond;
++@end
++@implementation TestLink
+++ (instancetype)displayLinkWithTarget:(id)target selector:(SEL)sel {
++    assert(target && sel && links == 0);
++    ++links;
++    return [self new];
++}
++- (void)addToRunLoop:(NSRunLoop *)loop forMode:(NSRunLoopMode)mode {
++    assert(loop == [NSRunLoop mainRunLoop] && [mode isEqualToString:NSRunLoopCommonModes]);
++}
++- (void)invalidate { assert(links == 1); --links; }
++@end
++
++using TV315FrameHandler = void (^)(CVPixelBufferRef, unsigned long long);
++static CFIndex sDirtyFrameCount;
++static int gFpsMin, gFpsPref, gFpsMax, frames;
++static bool tv315SingleViewer() { return tv315::viewers.load() == 1; }
++static void handleFramebuffer(CVPixelBufferRef, unsigned long long) { ++frames; }
++@interface ScreenCapturer : NSObject
++@end
++@implementation ScreenCapturer {
++    TestLink *mDisplayLink;
++    TV315FrameHandler mFrameHandler;
++    CVPixelBufferRef mFrame;
++}
+++ (instancetype)sharedCapturer {
++    static ScreenCapturer *one = [ScreenCapturer new];
++    return one;
++}
++- (void)onDisplayLink:(TestLink *)sender {
++    assert(mDisplayLink && mFrameHandler && sender == mDisplayLink);
++    mFrameHandler(mFrame, 0);
++}
++- (void)verify:(int)count {
++    assert(links == !!count);
++    if (count) {
++        assert(mDisplayLink && mFrameHandler);
++        const int before = frames;
++        [self onDisplayLink:mDisplayLink];
++        assert(frames == before + 1);
++    } else assert(!mDisplayLink && !mFrameHandler && !mFrame);
++}
++- (int)rate { return (int)mDisplayLink.preferredFrameRateRange.preferred; }
++#define CADisplayLink TestLink
++#define CAFrameRateRange TestRange
++#include "session-link.inc"
++#undef CAFrameRateRange
++#undef CADisplayLink
++@end
++#include "session-apply.inc"
++
++static void drain() {
++    dispatch_block_t run = queued;
++    queued = nil;
++    if (run) run();
++    [[ScreenCapturer sharedCapturer] verify:tv315::clients];
++}
++static bool trial(int code, int length) {
++    using namespace tv315;
++    assert(!clients && !links && !queued);
++    bool valid = true;
++    for (int j = 0; j < length; ++j, code /= 3) {
++        int event = code % 3;
++        if ((event == 0 && clients == 2) || (event == 1 && !clients)) {
++            valid = false;
++            break;
++        }
++        if (event == 2) drain();
++        else population(event ? -1 : 1);
++    }
++    drain();
++    while (clients) population(-1);
++    drain();
++    return valid;
++}
++
++int main() {
++    @autoreleasepool {
++        using namespace tv315;
++        int tested = 0;
++        for (int n = 1, count = 3; n <= 10; ++n, count *= 3)
++            for (int i = 0; i < count; ++i) @autoreleasepool { tested += trial(i, n); }
++        assert(tested == 9799);
++        auto screen = [ScreenCapturer sharedCapturer];
++        population(1);
++        setRate(20);
++        drain();
++        assert([screen rate] == 20);
++        population(-1);
++        population(1);
++        drain();
++        assert([screen rate] == 12);
++        setRate(8);
++        setRate(15);
++        drain();
++        assert([screen rate] == 15);
++        population(-1);
++        drain();
++        gFpsMax = 12;
++        population(1);
++        drain();
++        assert([screen rate] == 12);
++        population(-1);
++        drain();
++        std::printf("session: %d orders, single link, stop and rate checks passed\n", tested);
++    }
++}
