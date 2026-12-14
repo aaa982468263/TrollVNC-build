@@ -23,11 +23,11 @@ diff --git a/src/ScreenCapturer.mm b/src/ScreenCapturer.mm
      NSDictionary *mRenderProperties;
      CVPixelBufferRef mFrame;
      CADisplayLink *mDisplayLink;
-+    NSTimer *mFrameTimer;
++    dispatch_source_t mFrameTimer;
      TV315FrameHandler mFrameHandler;
      // Stats configuration (effective in DEBUG only)
      NSTimeInterval mStatsWindowSeconds; // average FPS logging window
-@@ -240,9 +241,20 @@
+@@ -240,9 +241,37 @@
  - (void)startCaptureWithFrameHandler:(TV315FrameHandler)frameHandler
                              minimum:(NSInteger)minimum
                            preferred:(NSInteger)preferred
@@ -36,38 +36,41 @@ diff --git a/src/ScreenCapturer.mm b/src/ScreenCapturer.mm
 +                         linkedRate:(unsigned)rate {
      NSAssert([NSThread isMainThread], @"Capture must run on the main thread");
      mFrameHandler = [frameHandler copy];
-+    [mFrameTimer invalidate];
++    if (mFrameTimer) dispatch_source_cancel(mFrameTimer);
 +    mFrameTimer = nil;
 +    if (rate >= 10 && rate <= 15) {
 +        [mDisplayLink invalidate];
 +        mDisplayLink = nil;
 +        // A slightly early display tick can miss the rolling limit by microseconds
 +        // and lose a whole frame. Schedule from the actual tick, before rendering.
-+        [self scheduleFrame:((1000000u + rate - 1) / rate) / 1000000.0];
-+        return;
++        const int64_t period = ((1000000u + rate - 1) / rate) * NSEC_PER_USEC;
++        auto arm = ^(dispatch_source_t timer) {
++            dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, period),
++                                      DISPATCH_TIME_FOREVER, NSEC_PER_MSEC);
++        };
++        mFrameTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
++        if (mFrameTimer) {
++            __weak dispatch_source_t current = mFrameTimer;
++            dispatch_source_set_event_handler(mFrameTimer, ^{
++                ScreenCapturer *screen = [ScreenCapturer sharedCapturer];
++                dispatch_source_t timer = current;
++                if (!timer || timer != screen->mFrameTimer) return;
++                arm(timer);
++                [screen onDisplayLink:nil];
++            });
++            arm(mFrameTimer);
++            dispatch_resume(mFrameTimer);
++            return;
++        }
 +    }
      if (!mDisplayLink) {
          mDisplayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onDisplayLink:)];
          [mDisplayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
-@@ -261,10 +273,22 @@
-     }
- }
-
-+- (void)scheduleFrame:(NSTimeInterval)period {
-+    mFrameTimer = [NSTimer timerWithTimeInterval:period repeats:NO block:^(NSTimer *timer) {
-+        ScreenCapturer *screen = [ScreenCapturer sharedCapturer];
-+        if (timer != screen->mFrameTimer) return;
-+        [screen scheduleFrame:period];
-+        [screen onDisplayLink:nil];
-+    }];
-+    [[NSRunLoop mainRunLoop] addTimer:mFrameTimer forMode:NSRunLoopCommonModes];
-+}
-+
- - (void)endCapture {
+@@ -265,6 +294,8 @@
      NSAssert([NSThread isMainThread], @"Capture must run on the main thread");
      [mDisplayLink invalidate];
      mDisplayLink = nil;
-+    [mFrameTimer invalidate];
++    if (mFrameTimer) dispatch_source_cancel(mFrameTimer);
 +    mFrameTimer = nil;
      mFrameHandler = nil;
      if (mFrame) CVPixelBufferRelease(mFrame);
@@ -100,7 +103,7 @@ diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
 
      // Desktop name
 -    gScreen->desktopName = strdup([[gDesktopName stringByAppendingString:@" [live1] [TV315:live] [TV315:avc3]"] UTF8String]);
-+    gScreen->desktopName = strdup([[gDesktopName stringByAppendingString:@" [pace2] [TV315:live] [TV315:avc3]"] UTF8String]);
++    gScreen->desktopName = strdup([[gDesktopName stringByAppendingString:@" [pace3] [TV315:live] [TV315:avc3]"] UTF8String]);
 
      // Server ports
      gScreen->port = gPort;
@@ -118,7 +121,7 @@ diff --git a/devkit/test-session.mm b/devkit/test-session.mm
  @end
  @implementation ScreenCapturer {
      TestLink *mDisplayLink;
-+    NSTimer *mFrameTimer;
++    dispatch_source_t mFrameTimer;
      TV315FrameHandler mFrameHandler;
      CVPixelBufferRef mFrame;
  }
@@ -128,7 +131,7 @@ diff --git a/devkit/test-session.mm b/devkit/test-session.mm
  - (void)onDisplayLink:(TestLink *)sender {
 -    assert(mDisplayLink && mFrameHandler && sender == mDisplayLink);
 +    if (!sender) {
-+        assert(!mDisplayLink && mFrameHandler && mFrameTimer.valid && [NSThread isMainThread]);
++        assert(!mDisplayLink && mFrameHandler && mFrameTimer && !dispatch_source_testcancel(mFrameTimer) && [NSThread isMainThread]);
 +        ++ticks;
 +        tv315::request(nullptr, nullptr);
 +        if (!tv315CanCapture()) return;
@@ -141,7 +144,7 @@ diff --git a/devkit/test-session.mm b/devkit/test-session.mm
  }
  - (void)verify:(int)count {
 +    if (mFrameTimer) {
-+        assert(count == 1 && mFrameTimer.valid && !links && !mDisplayLink && mFrameHandler);
++        assert(count == 1 && mFrameTimer && !dispatch_source_testcancel(mFrameTimer) && !links && !mDisplayLink && mFrameHandler);
 +        return;
 +    }
      assert(links == !!count);
@@ -159,7 +162,7 @@ diff --git a/devkit/test-session.mm b/devkit/test-session.mm
  #define CADisplayLink TestLink
  #define CAFrameRateRange TestRange
  #include "session-link.inc"
-@@ -236,6 +256,95 @@
+@@ -236,6 +256,100 @@
      std::puts("live: 20 probes x 120 ticks skipped; 7200 frames, sender polls 28801 to 7200; restart, stop, diagnostic checks passed");
  }
 
@@ -203,7 +206,9 @@ diff --git a/devkit/test-session.mm b/devkit/test-session.mm
 +    using namespace tv315;
 +    auto screen = [ScreenCapturer sharedCapturer];
 +    auto run = [](double duration) {
++        auto sentinel = [NSTimer scheduledTimerWithTimeInterval:duration + 1 repeats:NO block:^(NSTimer *) {}];
 +        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:duration]];
++        [sentinel invalidate];
 +    };
 +    population(1);
 +    drain();
@@ -221,6 +226,9 @@ diff --git a/devkit/test-session.mm b/devkit/test-session.mm
 +    }
 +    std::printf("pace: main run loop after 120 ms block, ticks %u, captures %u, gaps >=125 ms %u\n",
 +                ticks, taken, large);
++    for (unsigned i = 1; i < taken; ++i)
++        std::printf("%llu ", (unsigned long long)(actual[i] - actual[i - 1]));
++    std::puts("us between captures");
 +    std::fflush(stdout);
 +    assert(taken >= 35 && large <= 2);
 +    setRate(11);
@@ -255,7 +263,7 @@ diff --git a/devkit/test-session.mm b/devkit/test-session.mm
  int main() {
      @autoreleasepool {
          using namespace tv315;
-@@ -244,6 +353,8 @@
+@@ -244,6 +358,8 @@
              for (int i = 0; i < count; ++i) @autoreleasepool { tested += trial(i, n); }
          assert(tested == 9799);
          checkLive();
