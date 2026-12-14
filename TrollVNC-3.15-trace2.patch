@@ -1,0 +1,187 @@
+diff --git a/src/TV315Timing.h b/src/TV315Timing.h
+--- a/src/TV315Timing.h
++++ b/src/TV315Timing.h
+@@ -137,6 +137,79 @@
+ };
+ static TraceLog traceLog;
+ static std::atomic<bool> tracing{false};
++// trace2: independent of capture admission and the legacy 600-second buckets.
++// Same socket, numeric counters only. All access (including close) under guard.
++// Two write boundaries, up to ten timed samples and a final sample before
++// the next write/stop. Never associate a later frame's bytes with this one.
++struct QueuePoint {
++    Us at, sent, retrans;
++    unsigned buffered, window;
++};
++constexpr unsigned queueTicks = 10;
++struct QueueRow {
++    QueuePoint points[queueTicks + 3];
++    unsigned count = 0;
++    bool failed = false;
++
++    bool take() {
++        struct tcp_connection_info info{};
++        socklen_t size = sizeof(info);
++        if (failed || count >= queueTicks + 3 || probe.fd < 0 ||
++            getsockopt(probe.fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &info, &size) != 0 ||
++            size < offsetof(struct tcp_connection_info, tcpi_txretransmitbytes) +
++                   sizeof(info.tcpi_txretransmitbytes)) {
++            failed = true;
++            return false;
++        }
++        points[count++] = {now() - epoch, info.tcpi_txbytes, info.tcpi_txretransmitbytes,
++                           info.tcpi_snd_sbbytes, info.tcpi_snd_wnd};
++        return info.tcpi_snd_sbbytes != 0;
++    }
++
++    std::string reply(unsigned seq) const {
++        std::string out = "TV315:q:" + std::to_string(seq);
++        if (failed || count < 2 || points[0].buffered || points[count - 1].buffered)
++            return out + ":0";
++        out += ":1";
++        for (unsigned i = 0; i < count; ++i) {
++            const auto &p = points[i];
++            out += ";" + std::to_string(p.at) + "," + std::to_string(p.sent) + "," +
++                   std::to_string(p.retrans) + "," + std::to_string(p.buffered) + "," +
++                   std::to_string(p.window);
++        }
++        return out;
++    }
++};
++static_assert(sizeof(QueueRow) * traceCapacity <= 5 * 1024 * 1024, "trace2 memory budget");
++static std::unique_ptr<QueueRow[]> queueRows;
++static unsigned queuePending = 0;
++static Us queueGeneration = 0;
++
++static void finishQueue() {
++    if (queuePending) {
++        queueRows[queuePending - 1].take();
++        queuePending = 0;
++    }
++}
++
++// No socket/client pointers in the block. A stale timer cannot sample a
++// reconnected client or the next write. Skip missed ticks instead of bursting.
++static void scheduleQueue(Us generation, unsigned seq, Us written, unsigned tick) {
++    const Us t = now();
++    while (tick <= queueTicks && written + tick * 100000ULL <= t) ++tick;
++    if (tick > queueTicks) return;
++    const Us delay = written + tick * 100000ULL - t;
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)delay * 1000),
++                   dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
++        std::lock_guard<std::mutex> lk(guard);
++        if (generation != queueGeneration || seq != queuePending || !tracing.load()) return;
++        if (queueRows[seq - 1].take())
++            scheduleQueue(generation, seq, written, tick + 1);
++        else
++            queuePending = 0;
++    });
++}
++
+ static void traceSkip(Us t, unsigned reason) {
+     if (!tracing.load()) return;
+     std::lock_guard<std::mutex> lk(guard);
+@@ -263,6 +336,9 @@
+
+ static void clear() {
+     tracing.store(false);
++    ++queueGeneration;
++    queuePending = 0;
++    queueRows.reset();
+     traceLog = TraceLog{};
+     endPreview();
+     releaseProbe();
+@@ -395,7 +471,18 @@
+             }
+             return traceLog.page(index);
+         }
+-        const bool trace = length == 10 && !std::memcmp(cmd + 6, "trc1", 4);
++        // Four lowercase hex digits fit the existing 11-byte command limit.
++        if (length == 11 && cmd[6] == 'q' && !active.load() && queueRows) {
++            for (int i = 7; i < 11; ++i) {
++                const char ch = cmd[i];
++                if (ch >= '0' && ch <= '9') index = 16 * index + (ch - '0');
++                else if (ch >= 'a' && ch <= 'f') index = 16 * index + (ch - 'a' + 10);
++                else return {};
++            }
++            if (!index || index > traceLog.count) return "TV315:unavailable";
++            return queueRows[index - 1].reply(index);
++        }
++        const bool trace = length == 10 && !std::memcmp(cmd + 6, "trc2", 4);
+         const bool avc = trace || (length == 10 && !std::memcmp(cmd + 6, "avc3", 4));
+         if (avc || (length == 10 && !std::memcmp(cmd + 6, "feed", 4))) {
+             if (!active.load() || feeding.load() || probe.fd < 0 || !tv315SingleViewer() ||
+@@ -405,7 +492,13 @@
+             if (trace) {
+                 if (linkedRate != 12) return "TV315:unavailable";
+                 traceLog.rows.reset(new (std::nothrow) FrameTrace[traceCapacity]);
+-                return traceLog.rows ? "TV315:trc1" : "TV315:unavailable";
++                if (!traceLog.rows) return "TV315:unavailable";
++                queueRows.reset(new (std::nothrow) QueueRow[traceCapacity]);
++                if (!queueRows) {
++                    traceLog.rows.reset();
++                    return "TV315:unavailable";
++                }
++                return "TV315:trc2";
+             }
+             return avc ? "TV315:avc3" : "TV315:feed";
+         }
+@@ -415,6 +508,7 @@
+                 const Us t = now();
+                 elapsed = t - epoch;
+                 if (elapsed > limit) elapsed = limit;
++                finishQueue();
+                 sampleSender(t);
+                 releaseProbe();
+             }
+@@ -461,11 +555,11 @@
+     // Serialize with the original update thread. No stats lock held here.
+     pthread_mutex_lock(&cl->sendMutex);
+     if (cl->ublen == 0 && rfbSendTextChatMessage(cl, (uint32_t)out.size(), out.data()) &&
+-        (out == "TV315:feed" || out == "TV315:avc3" || out == "TV315:trc1")) {
++        (out == "TV315:feed" || out == "TV315:avc3" || out == "TV315:trc2")) {
+         std::lock_guard<std::mutex> lk(guard);
+         if (active.load() && owner == cl && clients == 1) {
+             if (out != "TV315:feed") video = std::make_shared<Encoder>();
+-            tracing.store(out == "TV315:trc1");
++            tracing.store(out == "TV315:trc2");
+             feedWindow = {};
+             captures.preview.store(true);
+             feeding.store(true);
+@@ -569,9 +663,24 @@
+     const char *wire = reinterpret_cast<const char *>(data.data());
+     int rc;
+     if (frame.id) {
++        {
++            std::lock_guard<std::mutex> lk(guard);
++            if (tracing.load() && owner == cl && video == enc && queueRows) {
++                finishQueue();
++                queueRows[frame.id - 1].take();
++            }
++        }
+         frame.writing = now();
+         rc = rfbWriteExact(cl, wire, (int)data.size());
+         frame.written = now();
++        if (rc > 0) {
++            std::lock_guard<std::mutex> lk(guard);
++            if (tracing.load() && owner == cl && video == enc && queueRows &&
++                queueRows[frame.id - 1].take()) {
++                queuePending = frame.id;
++                scheduleQueue(queueGeneration, frame.id, frame.written, 1);
++            }
++        }
+         interval(Write, frame.writing, frame.written, rc > 0 ? data.size() : 0, rc <= 0);
+     } else {
+         rc = p15WriteExact(cl, wire, (int)data.size());
+diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
+--- a/src/trollvncserver.mm
++++ b/src/trollvncserver.mm
+@@ -4547,7 +4547,7 @@
+     gScreen->frameBuffer = (char *)gFrontBuffer;
+
+     // Desktop name
+-    gScreen->desktopName = strdup([[gDesktopName stringByAppendingString:@" [trace1] [TV315:avc3]"] UTF8String]);
++    gScreen->desktopName = strdup([[gDesktopName stringByAppendingString:@" [trace2] [TV315:avc3]"] UTF8String]);
+
+     // Server ports
+     gScreen->port = gPort;

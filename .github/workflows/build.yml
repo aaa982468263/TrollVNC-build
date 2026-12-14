@@ -1,4 +1,4 @@
-name: Build TrollVNC 3.15 per-frame trace1 diagnostic
+name: Build TrollVNC 3.15 per-frame trace2 diagnostic
 on:
   push:
     branches: [codex/timing-315]
@@ -56,6 +56,98 @@ jobs:
           echo "7ba8febf9f35e5f30d043620ba761c5117173f849932a722cadc79c0a6d73812  timing-input/TrollVNC-3.15-trace.patch" | shasum -a 256 -c -
           git apply --check timing-input/TrollVNC-3.15-trace.patch
           git apply timing-input/TrollVNC-3.15-trace.patch
+          # Apply trace2 after trace1, then exercise the real sampler with a deterministic socket stub.
+          echo "624f203f5d229555633e081efa1d1a212fb0ded014946c0135e4c93ef48f71b5  timing-input/TrollVNC-3.15-trace2.patch" | shasum -a 256 -c -
+          git apply --check timing-input/TrollVNC-3.15-trace2.patch
+          git apply timing-input/TrollVNC-3.15-trace2.patch
+          {
+            cat <<'CPP'
+          #include <atomic>
+          #include <cassert>
+          #include <chrono>
+          #include <cstddef>
+          #include <memory>
+          #include <mutex>
+          #include <string>
+          #include <thread>
+          #include <dispatch/dispatch.h>
+          #include <sys/socket.h>
+          #include <netinet/in.h>
+          #include <netinet/tcp.h>
+          using Us = unsigned long long;
+          static Us now() {
+              using namespace std::chrono;
+              return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+          }
+          static Us epoch = now() - 725000000;
+          static std::mutex guard;
+          static std::atomic<bool> tracing{true};
+          static struct { int fd = 1; } probe;
+          static tcp_connection_info sample{};
+          static unsigned calls = 0;
+          static int testRead(int fd, int level, int option, tcp_connection_info *info, socklen_t *size) {
+              assert(fd == 1 && level == IPPROTO_TCP && option == TCP_CONNECTION_INFO);
+              assert(*size == sizeof(sample));
+              ++calls;
+              *info = sample;
+              return 0;
+          }
+          #define getsockopt testRead
+          CPP
+            sed -n '/^constexpr unsigned traceCapacity =/p; /^struct QueuePoint {/,/^static void traceSkip(/{ /^static void traceSkip(/!p; }' src/TV315Timing.h
+            cat <<'CPP'
+          #undef getsockopt
+          int main() {
+              std::unique_lock<std::mutex> lock(guard);
+              queueRows.reset(new QueueRow[traceCapacity]);
+              auto &row = queueRows[traceCapacity - 1];
+              sample.tcpi_snd_wnd = 4096;
+              assert(!row.take());
+              sample.tcpi_txbytes = sample.tcpi_snd_sbbytes = 2192;
+              assert(row.take());
+              queuePending = traceCapacity;
+              scheduleQueue(queueGeneration, queuePending, now(), 1);
+              sample.tcpi_txbytes += 1460;
+              sample.tcpi_txretransmitbytes = 1460;
+              sample.tcpi_snd_sbbytes = 0;
+              for (int i = 0; i < 300 && queuePending; ++i) {
+                  lock.unlock();
+                  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                  lock.lock();
+              }
+              assert(!queuePending && row.count == 3 && calls == 3);
+              assert(row.points[2].at >= 725000000);
+              assert(row.reply(traceCapacity).find("TV315:q:10816:1;") == 0);
+              assert(row.reply(traceCapacity).find(",3652,1460,0,4096") != std::string::npos);
+              auto &limit = queueRows[0];
+              for (unsigned n = 0; n < queueTicks + 3; ++n) assert(!limit.take());
+              assert(limit.reply(1).size() < 4096 && !limit.failed);
+              assert(!limit.take() && limit.failed && limit.reply(1) == "TV315:q:1:0");
+              queuePending = 2;
+              assert(!queueRows[1].take());
+              finishQueue();
+              assert(!queuePending && queueRows[1].count == 2);
+              probe.fd = -1;
+              assert(!queueRows[2].take() && queueRows[2].failed);
+              probe.fd = 1;
+              const auto before = calls;
+              queuePending = 1;
+              scheduleQueue(queueGeneration, 1, now(), 1);
+              ++queueGeneration;
+              scheduleQueue(queueGeneration, 2, now(), 1);
+              queueRows.reset(new QueueRow[traceCapacity]);
+              lock.unlock();
+              std::this_thread::sleep_for(std::chrono::milliseconds(350));
+              lock.lock();
+              assert(calls == before && queueRows[0].count == 0 && queueRows[1].count == 0);
+              queuePending = 0;
+              tracing.store(false);
+              queueRows.reset();
+          }
+          CPP
+          } | xcrun --sdk macosx clang++ -std=c++20 -fblocks -Wall -Wextra -Werror -fsanitize=address,undefined -x c++ - -o "$RUNNER_TEMP/test-queue"
+          "$RUNNER_TEMP/test-queue"
+          echo "trace2 queue checks passed"
           # Exercise the exact trace page implementation before building the iOS binaries.
           {
             cat <<'CPP'
@@ -128,15 +220,17 @@ jobs:
           FINALPACKAGE=1 gmake clean package
       - name: Inspect package
         run: |
-          cp packages/*.tipa TrollVNC-3.15-trace1.tipa
-          shasum -a 256 TrollVNC-3.15-trace1.tipa
+          cp packages/*.tipa TrollVNC-3.15-trace2.tipa
+          shasum -a 256 TrollVNC-3.15-trace2.tipa
           unzip -q packages/*.tipa -d "$RUNNER_TEMP/inspect"
           cd "$RUNNER_TEMP/inspect/Payload/TrollVNC.app"
           test -d TrollVNCPrefs.bundle
           test -d webclients
           LC_ALL=C grep -aqF 'TV315:started:avc3' trollvncserver
-          LC_ALL=C grep -aqF '[trace1] [TV315:avc3]' trollvncserver
-          LC_ALL=C grep -aqF 'TV315:trc1' trollvncserver
+          LC_ALL=C grep -aqF '[trace2] [TV315:avc3]' trollvncserver
+          LC_ALL=C grep -aqF 'TV315:trc2' trollvncserver
+          LC_ALL=C grep -aqF 'TV315:q:' trollvncserver
+          if LC_ALL=C grep -aqF '[trace1]' trollvncserver; then exit 1; fi
           LC_ALL=C grep -aqF 'TV315:done:' trollvncserver
           LC_ALL=C grep -aqF 'TV315:f:' trollvncserver
           if LC_ALL=C grep -aqF 'TV315:tc1' trollvncserver; then exit 1; fi
@@ -152,7 +246,7 @@ jobs:
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: TrollVNC-3.15-trace1
-          path: TrollVNC-3.15-trace1.tipa
+          name: TrollVNC-3.15-trace2
+          path: TrollVNC-3.15-trace2.tipa
           if-no-files-found: error
           retention-days: 3
