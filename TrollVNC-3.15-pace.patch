@@ -1,0 +1,257 @@
+diff --git a/src/ScreenCapturer.h b/src/ScreenCapturer.h
+--- a/src/ScreenCapturer.h
++++ b/src/ScreenCapturer.h
+@@ -42,11 +42,12 @@
+  */
+ @property(nonatomic, strong, readonly) NSDictionary *renderProperties;
+
+-// Main thread only. Updating the rate reuses the current display link.
++// Main thread only. Use a single clock, including during rate changes.
+ - (void)startCaptureWithFrameHandler:(TV315FrameHandler)frameHandler
+                             minimum:(NSInteger)minimum
+                           preferred:(NSInteger)preferred
+-                            maximum:(NSInteger)maximum;
++                            maximum:(NSInteger)maximum
++                         linkedRate:(unsigned)rate;
+ - (void)endCapture;
+
+ /**
+diff --git a/src/ScreenCapturer.mm b/src/ScreenCapturer.mm
+--- a/src/ScreenCapturer.mm
++++ b/src/ScreenCapturer.mm
+@@ -50,6 +50,7 @@
+     NSDictionary *mRenderProperties;
+     CVPixelBufferRef mFrame;
+     CADisplayLink *mDisplayLink;
++    NSTimer *mFrameTimer;
+     TV315FrameHandler mFrameHandler;
+     // Stats configuration (effective in DEBUG only)
+     NSTimeInterval mStatsWindowSeconds; // average FPS logging window
+@@ -240,9 +241,27 @@
+ - (void)startCaptureWithFrameHandler:(TV315FrameHandler)frameHandler
+                             minimum:(NSInteger)minimum
+                           preferred:(NSInteger)preferred
+-                            maximum:(NSInteger)maximum {
++                            maximum:(NSInteger)maximum
++                         linkedRate:(unsigned)rate {
+     NSAssert([NSThread isMainThread], @"Capture must run on the main thread");
+     mFrameHandler = [frameHandler copy];
++    [mFrameTimer invalidate];
++    mFrameTimer = nil;
++    if (rate >= 10 && rate <= 15) {
++        [mDisplayLink invalidate];
++        mDisplayLink = nil;
++        // A slightly early display tick can miss the rolling limit by microseconds
++        // and lose a whole frame. Schedule from the actual tick, before rendering.
++        const NSTimeInterval period = ((1000000u + rate - 1) / rate) / 1000000.0;
++        mFrameTimer = [NSTimer timerWithTimeInterval:period repeats:YES block:^(NSTimer *timer) {
++            ScreenCapturer *screen = [ScreenCapturer sharedCapturer];
++            if (timer != screen->mFrameTimer) return;
++            timer.fireDate = [NSDate dateWithTimeIntervalSinceNow:period];
++            [screen onDisplayLink:nil];
++        }];
++        [[NSRunLoop mainRunLoop] addTimer:mFrameTimer forMode:NSRunLoopCommonModes];
++        return;
++    }
+     if (!mDisplayLink) {
+         mDisplayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onDisplayLink:)];
+         [mDisplayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+@@ -265,6 +284,8 @@
+     NSAssert([NSThread isMainThread], @"Capture must run on the main thread");
+     [mDisplayLink invalidate];
+     mDisplayLink = nil;
++    [mFrameTimer invalidate];
++    mFrameTimer = nil;
+     mFrameHandler = nil;
+     if (mFrame) CVPixelBufferRelease(mFrame);
+     mFrame = nullptr;
+diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
+--- a/src/trollvncserver.mm
++++ b/src/trollvncserver.mm
+@@ -4382,14 +4382,17 @@
+         [capture endCapture];
+         return;
+     }
+-    if (!hz && !gFpsMin && !gFpsPref && !gFpsMax && tv315SingleViewer())
++    const bool single = tv315SingleViewer();
++    const unsigned linked = single ? hz : 0;
++    if (!hz && !gFpsMin && !gFpsPref && !gFpsMax && single)
+         hz = tv315::defaultRate;
+     const int fps = (int)tv315::cadence(hz);
+     [capture startCaptureWithFrameHandler:^(CVPixelBufferRef frame, unsigned long long started) {
+         handleFramebuffer(frame, started);
+     } minimum:(fps ? fps : gFpsMin)
+       preferred:(fps ? fps : gFpsPref)
+-        maximum:(fps ? fps : gFpsMax)];
++        maximum:(fps ? fps : gFpsMax)
++     linkedRate:linked];
+ }
+
+ static void prepareBulletinManager(void) {
+@@ -4531,7 +4534,7 @@
+     gScreen->frameBuffer = (char *)gFrontBuffer;
+
+     // Desktop name
+-    gScreen->desktopName = strdup([[gDesktopName stringByAppendingString:@" [live1] [TV315:live] [TV315:avc3]"] UTF8String]);
++    gScreen->desktopName = strdup([[gDesktopName stringByAppendingString:@" [pace1] [TV315:live] [TV315:avc3]"] UTF8String]);
+
+     // Server ports
+     gScreen->port = gPort;
+diff --git a/devkit/test-session.mm b/devkit/test-session.mm
+--- a/devkit/test-session.mm
++++ b/devkit/test-session.mm
+@@ -81,10 +81,14 @@
+ static int gFpsMin, gFpsPref, gFpsMax, frames;
+ static bool tv315SingleViewer() { return tv315::viewers.load() == 1; }
+ static void handleFramebuffer(CVPixelBufferRef, unsigned long long) { ++frames; }
++extern "C" bool tv315CanCapture();
++static unsigned ticks, taken;
++static uint64_t actual[128];
+ @interface ScreenCapturer : NSObject
+ @end
+ @implementation ScreenCapturer {
+     TestLink *mDisplayLink;
++    NSTimer *mFrameTimer;
+     TV315FrameHandler mFrameHandler;
+     CVPixelBufferRef mFrame;
+ }
+@@ -94,10 +98,23 @@
+ }
+ - (void)forceNextFrameUpdate { sDirtyFrameCount = 0; }
+ - (void)onDisplayLink:(TestLink *)sender {
+-    assert(mDisplayLink && mFrameHandler && sender == mDisplayLink);
++    if (!sender) {
++        assert(!mDisplayLink && mFrameHandler && mFrameTimer.valid && [NSThread isMainThread]);
++        ++ticks;
++        tv315::request(nullptr, nullptr);
++        if (!tv315CanCapture()) return;
++        assert(taken < 128);
++        actual[taken++] = tv315::captures.attempt;
++        tv315::captures.published();
++        if (ticks == 8) [NSThread sleepForTimeInterval:0.120];
++    } else assert(mDisplayLink && mFrameHandler && sender == mDisplayLink);
+     mFrameHandler(mFrame, 0);
+ }
+ - (void)verify:(int)count {
++    if (mFrameTimer) {
++        assert(count == 1 && mFrameTimer.valid && !links && !mDisplayLink && mFrameHandler);
++        return;
++    }
+     assert(links == !!count);
+     if (count) {
+         assert(mDisplayLink && mFrameHandler);
+@@ -106,7 +123,10 @@
+         assert(frames == before + 1);
+     } else assert(!mDisplayLink && !mFrameHandler && !mFrame);
+ }
+-- (int)rate { return (int)mDisplayLink.preferredFrameRateRange.preferred; }
++- (int)rate {
++    return mFrameTimer ? (int)(1.0 / mFrameTimer.timeInterval + 0.5) :
++                         (int)mDisplayLink.preferredFrameRateRange.preferred;
++}
+ #define CADisplayLink TestLink
+ #define CAFrameRateRange TestRange
+ #include "session-link.inc"
+@@ -236,6 +256,93 @@
+     std::puts("live: 20 probes x 120 ticks skipped; 7200 frames, sender polls 28801 to 7200; restart, stop, diagnostic checks passed");
+ }
+
++static void checkTiming() {
++    for (unsigned hz = 10; hz <= 15; ++hz) {
++        const unsigned period = (1000000 + hz - 1) / hz;
++        tv315::CaptureBudget native, paced;
++        native.setRate(hz);
++        paced.setRate(hz);
++        unsigned seed = 315, oldCount = 0, count = 0, misses = 0;
++        uint64_t clock = 1000000, nativeLast = 0;
++        for (unsigned j = 0; j < 300 * hz; ++j) {
++            seed = 1664525u * seed + 1013904223u;
++            const unsigned jitter = (seed >> 8) % 3001;
++            const auto nominal = 1000000 + j * 1000000ULL / hz + jitter;
++            if (native.start(nominal, j + 1, true, false)) {
++                if (oldCount && nominal - nativeLast > 3 * period / 2) ++misses;
++                ++oldCount;
++                nativeLast = nominal;
++                native.published();
++            }
++            const auto last = clock;
++            clock += period + jitter;
++            if (clock > 301000000) continue;
++            assert(clock - last < 3 * period / 2);
++            assert(paced.start(clock, j + 1, true, false));
++            ++count;
++            paced.published();
++            assert(!paced.start(clock + 1, j + 2, true, false));
++        }
++        assert(count <= 300 * hz && count > 290 * hz);
++        if (hz == 12) {
++            assert(misses && count > oldCount);
++            std::printf("pace: synthetic 12 Hz, early gaps %u, captures %u vs %u in 300 s\n",
++                        misses, oldCount, count);
++        }
++    }
++}
++
++static void checkPace() {
++    using namespace tv315;
++    auto screen = [ScreenCapturer sharedCapturer];
++    auto run = [](double duration) {
++        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:duration]];
++    };
++    population(1);
++    drain();
++    assert(links == 1);
++    setRate(12);
++    drain();
++    assert(!links && [screen rate] == 12);
++    run(3.25);
++    assert(taken >= 24 && taken <= ticks);
++    unsigned large = 0;
++    for (unsigned i = 1; i < taken; ++i) {
++        assert(actual[i] - actual[i - 1] >= 1000000 / 24);
++        if (i >= 12) assert(actual[i] - actual[i - 12] >= 1000000);
++        large += actual[i] - actual[i - 1] >= 125000;
++    }
++    std::printf("pace: main run loop after 120 ms block, ticks %u, captures %u, gaps >=125 ms %u\n",
++                ticks, taken, large);
++    setRate(11);
++    drain();
++    assert(!links && [screen rate] == 11);
++    const unsigned before = ticks;
++    run(0.32);
++    assert(ticks > before);
++    setRate(20);
++    drain();
++    assert(links && [screen rate] == 20);
++    const unsigned changed = ticks;
++    run(0.15);
++    assert(ticks == changed);
++    setRate(15);
++    drain();
++    assert(!links);
++    population(1);
++    drain();
++    assert(links);
++    population(-1);
++    drain();
++    setRate(10);
++    drain();
++    assert(!links);
++    population(-1);
++    drain();
++    run(0.15);
++    assert(!links && ticks == changed && !clients && !wantsFrames);
++}
++
+ int main() {
+     @autoreleasepool {
+         using namespace tv315;
+@@ -244,6 +351,8 @@
+             for (int i = 0; i < count; ++i) @autoreleasepool { tested += trial(i, n); }
+         assert(tested == 9799);
+         checkLive();
++        checkTiming();
++        checkPace();
+         auto screen = [ScreenCapturer sharedCapturer];
+         population(1);
+         setRate(20);

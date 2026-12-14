@@ -1,4 +1,4 @@
-name: Build TrollVNC 3.15 preview without per-frame diagnostics
+name: Build TrollVNC 3.15 paced single-viewer preview
 on:
   push:
     branches: [codex/timing-315]
@@ -73,6 +73,9 @@ jobs:
           echo "2b20df7d6358d2be4b252d3e779348d2e9e304b1fca09e8e57cca96db30221ae  timing-input/TrollVNC-3.15-session.patch" | shasum -a 256 -c -
           git apply --check timing-input/TrollVNC-3.15-session.patch
           git apply timing-input/TrollVNC-3.15-session.patch
+          echo "b102d9df19c33d72b35383a0a78b5f912085ce00424c72080c9e15d2e000b8fb  timing-input/TrollVNC-3.15-pace.patch" | shasum -a 256 -c -
+          git apply --check timing-input/TrollVNC-3.15-pace.patch
+          git apply timing-input/TrollVNC-3.15-pace.patch
           sed -n '/^namespace tv315 {/,/^static void offerFrame(/{ /^static void offerFrame(/!p; }; /^static void clear() {/,/^} \/\/ namespace tv315/p' src/TV315Timing.h > "$RUNNER_TEMP/session-timing.inc"
           sed -n '/^static bool previewStale =/,/^}/p' src/trollvncserver.mm > "$RUNNER_TEMP/session-gate.inc"
           sed -n '/^- (void)startCaptureWithFrameHandler:/,/^- (void)setStatsLogWindowSeconds:/{ /setStatsLogWindowSeconds:/!p; }' src/ScreenCapturer.mm > "$RUNNER_TEMP/session-link.inc"
@@ -109,15 +112,15 @@ jobs:
           FINALPACKAGE=1 gmake clean package
       - name: Inspect package
         run: |
-          cp packages/*.tipa TrollVNC-3.15-live1.tipa
-          shasum -a 256 TrollVNC-3.15-live1.tipa
+          cp packages/*.tipa TrollVNC-3.15-pace1.tipa
+          shasum -a 256 TrollVNC-3.15-pace1.tipa
           unzip -q packages/*.tipa -d "$RUNNER_TEMP/inspect"
           cd "$RUNNER_TEMP/inspect/Payload/TrollVNC.app"
           test -d TrollVNCPrefs.bundle
           test -d webclients
           LC_ALL=C grep -aqF 'TV315:started:avc3' trollvncserver
           if LC_ALL=C grep -aqF 'TV315:tc1' trollvncserver; then exit 1; fi
-          LC_ALL=C grep -aqF '[live1] [TV315:live] [TV315:avc3]' trollvncserver
+          LC_ALL=C grep -aqF '[pace1] [TV315:live] [TV315:avc3]' trollvncserver
           otool -L trollvncserver | grep VideoToolbox
           LC_ALL=C grep -aqF 'TV315:stopped:' trollvncserver
           for bin in TrollVNC trollvncmanager trollvncserver; do
@@ -130,7 +133,7 @@ jobs:
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: TrollVNC-3.15-live1
-          path: TrollVNC-3.15-live1.tipa
+          name: TrollVNC-3.15-pace1
+          path: TrollVNC-3.15-pace1.tipa
           if-no-files-found: error
           retention-days: 3
