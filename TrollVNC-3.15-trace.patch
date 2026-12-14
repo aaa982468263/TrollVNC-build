@@ -1,0 +1,300 @@
+diff --git a/src/TV315Demand.h b/src/TV315Demand.h
+--- a/src/TV315Demand.h
++++ b/src/TV315Demand.h
+@@ -58,17 +58,20 @@
+         if (!linked) window = {};
+         due = 0;
+     }
++    unsigned skipped = 0; // Read on the display thread only.
+     bool start(uint64_t now, uint64_t requested, bool single, bool busy) {
++        skipped = 0;
+         ticket = requested;
+         if (!single) return true;
+-        if (busy) return false;
++        if (busy) { skipped = 1; return false; }
+         // Anchor deadlines to actual callbacks. A little jitter around an
+         // arbitrary clock boundary must not halve a native 12 Hz stream.
+         const uint64_t step = 1000000 / rate;
+-        if (now < due || (attempt && now - attempt < step / 2)) return false;
++        if (now < due || (attempt && now - attempt < step / 2)) { skipped = 2; return false; }
+         const bool granted = preview.exchange(false);
+-        if (!granted && attempt && requested == done && now - attempt < 250000) return false;
++        if (!granted && attempt && requested == done && now - attempt < 250000) { skipped = 4; return false; }
+         if (linked && !window.take(now, rate)) {
++            skipped = 8;
+             if (granted) preview.store(true);
+             return false;
+         }
+diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
+--- a/src/trollvncserver.mm
++++ b/src/trollvncserver.mm
+@@ -2000,7 +2000,10 @@
+     // No client pointers cross threads. Preserve custom tiling and multi-viewer behavior.
+     const auto now = tv315::now();
+     if (!tv315::captures.start(now, tv315::requested.load(), tv315SingleViewer(),
+-                              gInflight.load(std::memory_order_relaxed) > 0)) return false;
++                              gInflight.load(std::memory_order_relaxed) > 0)) {
++        tv315::traceSkip(now, tv315::captures.skipped);
++        return false;
++    }
+     tv315::feedFrameEpoch = 0;
+     if (tv315::feeding.load() && !tv315::feedReady(now)) return false;
+     if (previewStale && !tv315::feedFrameEpoch) [[ScreenCapturer sharedCapturer] forceNextFrameUpdate];
+@@ -4544,7 +4547,7 @@
+     gScreen->frameBuffer = (char *)gFrontBuffer;
+
+     // Desktop name
+-    gScreen->desktopName = strdup([[gDesktopName stringByAppendingString:@" [TV315:avc3]"] UTF8String]);
++    gScreen->desktopName = strdup([[gDesktopName stringByAppendingString:@" [trace1] [TV315:avc3]"] UTF8String]);
+
+     // Server ports
+     gScreen->port = gPort;
+diff --git a/src/TV315Timing.h b/src/TV315Timing.h
+--- a/src/TV315Timing.h
++++ b/src/TV315Timing.h
+@@ -7,6 +7,7 @@
+ #include <cstring>
+ #include <mutex>
+ #include <memory>
++#include <new>
+ #include "TV315Encoder.h"
+ #include <string>
+ #include <jpeg/turbojpeg.h>
+@@ -101,6 +102,47 @@
+ static Us epoch = 0, elapsed = 0, pending = 0;
+ static thread_local Us updateStart = 0;
+
++// trace1 is a separate, opt-in dialect. No images or client identifiers.
++// Only the owner may read pages, after stop. All state below is under guard,
++// except the fast check on the display thread and the output thread's copy.
++struct FrameTrace {
++    unsigned id = 0, skipped = 0, bytes = 0;
++    Us request = 0, capture = 0, ready = 0, encode = 0, encoded = 0, writing = 0, written = 0;
++};
++constexpr unsigned traceCapacity = 10816, tracePage = 16; // 900 s at 12 Hz + boundary
++struct TraceLog {
++    std::unique_ptr<FrameTrace[]> rows;
++    unsigned requests = 0, count = 0;
++    bool invalid = false;
++    FrameTrace pending;
++    Us candidate = 0, capture = 0, ready = 0;
++
++    void skip(Us t, unsigned reason) {
++        if (pending.id && t >= pending.request) pending.skipped |= reason;
++    }
++
++    std::string page(unsigned index) const {
++        const unsigned start = index * tracePage;
++        if (start >= count) return "TV315:unavailable";
++        std::string out = "TV315:f:" + std::to_string(index);
++        for (unsigned i = start; i < count && i < start + tracePage; ++i) {
++            const auto &f = rows[i];
++            out += ";" + std::to_string(f.id);
++            for (Us t : {f.request, f.capture, f.ready, f.encode, f.encoded, f.writing, f.written})
++                out += "," + std::to_string(t - epoch);
++            out += "," + std::to_string(f.bytes) + "," + std::to_string(f.skipped);
++        }
++        return out;
++    }
++};
++static TraceLog traceLog;
++static std::atomic<bool> tracing{false};
++static void traceSkip(Us t, unsigned reason) {
++    if (!tracing.load()) return;
++    std::lock_guard<std::mutex> lk(guard);
++    if (tracing.load()) traceLog.skip(t, reason);
++}
++
+ // Called with guard held. A private descriptor keeps capture callbacks from
+ // observing a recycled descriptor after disconnect. Never read/write on it.
+ static void sampleSender(Us t) {
+@@ -153,8 +195,15 @@
+     }
+     if (feedWindow.allow(t, info.tcpi_snd_sbbytes, info.tcpi_snd_wnd,
+                          (info.tcpi_flags & TCPCI_FLAG_LOSSRECOVERY) != 0, captures.rate)) {
++        if (tracing.load()) traceLog.candidate = t;
+         feedFrameEpoch = epoch;
+         return true;
++    }
++    if (tracing.load()) {
++        const unsigned reasons = (info.tcpi_snd_sbbytes ? 16u : 0u) |
++            (info.tcpi_snd_wnd ? 0u : 32u) |
++            ((info.tcpi_flags & TCPCI_FLAG_LOSSRECOVERY) ? 64u : 0u);
++        traceLog.skip(t, reasons ? reasons : 128u);
+     }
+     captures.preview.store(true); // Check again at the next eligible display tick.
+     return false;
+@@ -201,11 +250,20 @@
+         if (video) videoReady = true;
+         else sraRgnOr(cl->requestedRegion, cl->modifiedRegion);
+         pthread_cond_signal(&cl->updateCond);
++        // The preview can already be ready when the next request arrives.
++        if (tracing.load()) {
++            traceLog.capture = traceLog.candidate;
++            traceLog.ready = now();
++        }
+         captures.published();
++    } else if (tracing.load()) {
++        traceLog.skip(now(), 256);
+     }
+ }
+
+ static void clear() {
++    tracing.store(false);
++    traceLog = TraceLog{};
+     endPreview();
+     releaseProbe();
+     active.store(false);
+@@ -260,7 +318,21 @@
+ static void record(Stage stage, Us begin, Us bytes = 0, bool failed = false) {
+     if (active.load()) interval(stage, begin, now(), bytes, failed);
+ }
+-static void request(rfbClientPtr, rfbFramebufferUpdateRequestMsg *) {
++static void request(rfbClientPtr cl, rfbFramebufferUpdateRequestMsg *) {
++    if (tracing.load()) {
++        const Us t = now();
++        std::lock_guard<std::mutex> lk(guard);
++        if (tracing.load() && owner == cl) {
++            // A second request before the first update is ambiguous. Never
++            // shift subsequent timings into the missing frame's slot.
++            if (traceLog.pending.id || traceLog.requests >= traceCapacity) {
++                traceLog.invalid = true;
++            } else {
++                traceLog.pending.id = ++traceLog.requests;
++                traceLog.pending.request = t;
++            }
++        }
++    }
+     ++requested;
+     if (active.load()) record(Request, now());
+ }
+@@ -316,12 +388,25 @@
+             return "TV315:heat:" + std::to_string((int)[NSProcessInfo processInfo].thermalState)
+                 + ":" + std::to_string(linkedRate ? linkedRate : defaultRate);
+         }
+-        // avc3 is an explicit offer of RFB encoding 50 for a half-sized preview.
+-        const bool avc = length == 10 && !std::memcmp(cmd + 6, "avc3", 4);
++        if (length == 10 && cmd[6] == 'f' && !active.load() && traceLog.rows) {
++            for (int i = 7; i < 10; ++i) {
++                if (cmd[i] < '0' || cmd[i] > '9') return {};
++                index = index * 10 + cmd[i] - '0';
++            }
++            return traceLog.page(index);
++        }
++        const bool trace = length == 10 && !std::memcmp(cmd + 6, "trc1", 4);
++        const bool avc = trace || (length == 10 && !std::memcmp(cmd + 6, "avc3", 4));
+         if (avc || (length == 10 && !std::memcmp(cmd + 6, "feed", 4))) {
+             if (!active.load() || feeding.load() || probe.fd < 0 || !tv315SingleViewer() ||
+                 now() - epoch >= 5000000) return "TV315:unavailable";
+             if (avc && !tv315VideoViewer()) return "TV315:unavailable";
++            if (traceLog.rows) return "TV315:unavailable";
++            if (trace) {
++                if (linkedRate != 12) return "TV315:unavailable";
++                traceLog.rows.reset(new (std::nothrow) FrameTrace[traceCapacity]);
++                return traceLog.rows ? "TV315:trc1" : "TV315:unavailable";
++            }
+             return avc ? "TV315:avc3" : "TV315:feed";
+         }
+         if (length == 10 && !std::memcmp(cmd + 6, "stop", 4)) {
+@@ -332,6 +417,11 @@
+                 if (elapsed > limit) elapsed = limit;
+                 sampleSender(t);
+                 releaseProbe();
++            }
++            if (traceLog.rows) {
++                tracing.store(false);
++                return "TV315:done:" + std::to_string(traceLog.requests) + ":" +
++                    std::to_string(traceLog.count) + ":" + (traceLog.invalid ? "1" : "0");
+             }
+             return "TV315:stopped:" + std::to_string(elapsed);
+         }
+@@ -371,10 +461,11 @@
+     // Serialize with the original update thread. No stats lock held here.
+     pthread_mutex_lock(&cl->sendMutex);
+     if (cl->ublen == 0 && rfbSendTextChatMessage(cl, (uint32_t)out.size(), out.data()) &&
+-        (out == "TV315:feed" || out == "TV315:avc3")) {
++        (out == "TV315:feed" || out == "TV315:avc3" || out == "TV315:trc1")) {
+         std::lock_guard<std::mutex> lk(guard);
+         if (active.load() && owner == cl && clients == 1) {
+-            if (out == "TV315:avc3") video = std::make_shared<Encoder>();
++            if (out != "TV315:feed") video = std::make_shared<Encoder>();
++            tracing.store(out == "TV315:trc1");
+             feedWindow = {};
+             captures.preview.store(true);
+             feeding.store(true);
+@@ -388,6 +479,7 @@
+     return tv315::active.load() ? tv315::now() : 0;
+ }
+ extern "C" void tv315EndCapture(unsigned long long t, bool changed) {
++    if (t && !changed) tv315::traceSkip(t, 256);
+     if (t) tv315::record(changed ? tv315::Capture : tv315::Unchanged, t);
+ }
+
+@@ -417,11 +509,19 @@
+ // and the client remain valid for the entire call. No asynchronous socket use.
+ extern "C" rfbBool p15SendFramebufferUpdate(rfbClientPtr cl, sraRegionPtr region) {
+     using namespace tv315;
++    FrameTrace frame;
+     std::shared_ptr<Encoder> enc;
+     unsigned hz = defaultRate;
+     if (feeding.load()) {
+         std::lock_guard<std::mutex> lk(guard);
+         if (video && videoReady && active.load() && owner == cl && clients == 1) {
++            if (tracing.load()) {
++                frame = traceLog.pending;
++                frame.capture = traceLog.capture;
++                frame.ready = traceLog.ready;
++                traceLog.pending = {};
++                if (!frame.id) traceLog.invalid = true;
++            }
+             enc = video;
+             if (linkedRate) hz = linkedRate;
+             videoReady = false;
+@@ -433,6 +533,7 @@
+     bool key = false;
+     cl->screen->displayHook(cl);
+     const auto start = now();
++    frame.encode = start;
+     const bool valid = cl->ublen == 0 && s && s != cl->screen && s->bitsPerPixel == 32 &&
+         s->width == cl->screen->width / 2 && s->height == cl->screen->height / 2 &&
+         s->width >= 128 && s->width <= 1024 && s->height >= 128 && s->height <= 1024 &&
+@@ -442,6 +543,7 @@
+         ok = valid && enc->encode(s->frameBuffer, s->width, s->height, s->paddedWidthInBytes,
+                                   data, key, hz) && !data.empty() && data.size() <= 1024 * 1024;
+     }
++    if (frame.id) frame.encoded = now();
+     record(Avc, start, data.size(), !ok);
+     {
+         std::lock_guard<std::mutex> lk(guard);
+@@ -461,10 +563,29 @@
+     sraRgnMakeEmpty(cl->copyRegion);
+     pthread_mutex_unlock(&cl->updateMutex);
+     const uint32_t header[] = {htonl(1), 0, htonl((uint32_t(s->width) << 16) | s->height),
+-                               htonl(50), htonl(uint32_t(data.size())), htonl(key ? 2 : 0)};
++                               htonl(50), htonl(uint32_t(data.size())), htonl((frame.id << 2) | (key ? 2u : 0u))};
+     const auto h = reinterpret_cast<const uint8_t *>(header);
+     data.insert(data.begin(), h, h + sizeof(header));
+-    const int rc = p15WriteExact(cl, reinterpret_cast<const char *>(data.data()), (int)data.size());
++    const char *wire = reinterpret_cast<const char *>(data.data());
++    int rc;
++    if (frame.id) {
++        frame.writing = now();
++        rc = rfbWriteExact(cl, wire, (int)data.size());
++        frame.written = now();
++        interval(Write, frame.writing, frame.written, rc > 0 ? data.size() : 0, rc <= 0);
++    } else {
++        rc = p15WriteExact(cl, wire, (int)data.size());
++    }
++    if (frame.id && rc > 0) {
++        frame.bytes = static_cast<unsigned>(data.size());
++        std::lock_guard<std::mutex> lk(guard);
++        if (tracing.load() && owner == cl && video == enc) {
++            if (frame.id != traceLog.count + 1 || traceLog.count >= traceCapacity)
++                traceLog.invalid = true;
++            else
++                traceLog.rows[traceLog.count++] = frame;
++        }
++    }
+     cl->screen->displayFinishedHook(cl, rc > 0);
+     if (rc <= 0) rfbCloseClient(cl);
+     return rc > 0;

@@ -1,4 +1,4 @@
-name: Build TrollVNC 3.15 grouped area filter
+name: Build TrollVNC 3.15 per-frame trace1 diagnostic
 on:
   push:
     branches: [codex/timing-315]
@@ -49,34 +49,48 @@ jobs:
           echo "a71296df02330153c4ab0af28f29f63e49b89c54f9f7645571c490ba39ae21cc  timing-input/TrollVNC-3.15-avc.patch" | shasum -a 256 -c -
           git apply --check timing-input/TrollVNC-3.15-avc.patch
           git apply timing-input/TrollVNC-3.15-avc.patch
+          sed 's/namespace tv315/namespace ref315/g' src/TV315Demand.h > "$RUNNER_TEMP/area-reference.h"
           echo "91654e9c7534448ab419880b13a1c3926ecb4efdeacff998311d1f58dcba30be  timing-input/TrollVNC-3.15-scale.patch" | shasum -a 256 -c -
           git apply --check timing-input/TrollVNC-3.15-scale.patch
           git apply timing-input/TrollVNC-3.15-scale.patch
-          echo "3d39bd2327ab4910f6352c6a594faa3a652c9fd923a796a8e4f8227f71fcbb80  timing-input/TrollVNC-3.15-surface.patch" | shasum -a 256 -c -
-          git apply --check timing-input/TrollVNC-3.15-surface.patch
-          git apply timing-input/TrollVNC-3.15-surface.patch
-          if grep -E 'IOSurfaceAccelerator|CMSampleBuffer' src/ScreenCapturer.mm src/ScreenCapturer.h; then exit 1; fi
-          xcrun --sdk macosx clang++ -std=c++20 -fobjc-arc -Wall -Wextra -Werror -fsanitize=address,undefined devkit/test-surface.mm -framework Foundation -framework IOSurface -framework CoreVideo -framework CoreFoundation -o "$RUNNER_TEMP/test-surface"
-          "$RUNNER_TEMP/test-surface"
-          sed 's/namespace tv315/namespace ref315/g' src/TV315Demand.h > "$RUNNER_TEMP/area-reference.h"
-          echo "e7b6a3f01b1db956822e3eb167f6184f9825aa1eae0df93bb037bff017940c96  timing-input/TrollVNC-3.15-quad.patch" | shasum -a 256 -c -
-          git apply --check timing-input/TrollVNC-3.15-quad.patch
-          git apply timing-input/TrollVNC-3.15-quad.patch
-          xcrun --sdk macosx clang++ -std=c++20 -Wall -Wextra -Werror -I"$RUNNER_TEMP" -fsanitize=address,undefined devkit/test-area.cpp -framework Accelerate -o "$RUNNER_TEMP/test-area"
-          "$RUNNER_TEMP/test-area"
-          echo "2b20df7d6358d2be4b252d3e779348d2e9e304b1fca09e8e57cca96db30221ae  timing-input/TrollVNC-3.15-session.patch" | shasum -a 256 -c -
-          git apply --check timing-input/TrollVNC-3.15-session.patch
-          git apply timing-input/TrollVNC-3.15-session.patch
-          echo "2e42982a9b36677aed5567fd72db511a3197fac27c69ebd7218dada14b3aed65  timing-input/TrollVNC-3.15-pace.patch" | shasum -a 256 -c -
-          git apply --check timing-input/TrollVNC-3.15-pace.patch
-          git apply timing-input/TrollVNC-3.15-pace.patch
-          sed 's/namespace tv315/namespace ref315/g' src/TV315Demand.h > "$RUNNER_TEMP/area-reference.h"
-          echo "09720c9b2a2de3b3bcfd1de0be587f7391a596eca01099ba3831954b276a886a  timing-input/TrollVNC-3.15-area.patch" | shasum -a 256 -c -
-          git apply --check timing-input/TrollVNC-3.15-area.patch
-          git apply timing-input/TrollVNC-3.15-area.patch
-          echo "1c916a9b0e318831e291b1eb05b3c7962313c6515320962edf2d9f6ec65b53eb  timing-input/TrollVNC-3.15-block.patch" | shasum -a 256 -c -
-          git apply --check timing-input/TrollVNC-3.15-block.patch
-          git apply timing-input/TrollVNC-3.15-block.patch
+          echo "7ba8febf9f35e5f30d043620ba761c5117173f849932a722cadc79c0a6d73812  timing-input/TrollVNC-3.15-trace.patch" | shasum -a 256 -c -
+          git apply --check timing-input/TrollVNC-3.15-trace.patch
+          git apply timing-input/TrollVNC-3.15-trace.patch
+          # Exercise the exact trace page implementation before building the iOS binaries.
+          {
+            cat <<'CPP'
+          #include <cassert>
+          #include <memory>
+          #include <string>
+          using Us = unsigned long long;
+          static Us epoch = 100;
+          CPP
+            sed -n '/^struct FrameTrace {/,/^static TraceLog traceLog;/p' src/TV315Timing.h
+            cat <<'CPP'
+          int main() {
+              using namespace std;
+              auto &t = traceLog;
+              t.rows = make_unique<FrameTrace[]>(traceCapacity);
+              t.pending.id = 1;
+              t.pending.request = 110;
+              t.skip(109, 1);
+              t.skip(111, 16);
+              t.skip(112, 64);
+              assert(t.pending.skipped == 80);
+              for (unsigned n = 0; n < traceCapacity; ++n)
+                  t.rows[n] = {n+1, 80, 2000, 110, 105, 112, 120, 130, 140, 150};
+              t.count = 17;
+              assert(t.page(1) == "TV315:f:1;17,10,5,12,20,30,40,50,2000,80");
+              assert(t.page(2) == "TV315:unavailable");
+              t.count = traceCapacity;
+              assert(t.page(675).find(";10816,") != string::npos);
+              assert(t.page(676) == "TV315:unavailable");
+              t = TraceLog{};
+              assert(!t.rows && !t.count && !t.pending.id);
+          }
+          CPP
+          } | xcrun --sdk macosx clang++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -x c++ - -o "$RUNNER_TEMP/test-trace"
+          "$RUNNER_TEMP/test-trace"
           xcrun --sdk macosx clang++ -std=c++20 -Wall -Wextra -Werror -I"$RUNNER_TEMP" -fsanitize=address,undefined devkit/test-area.cpp -framework Accelerate -o "$RUNNER_TEMP/test-area"
           "$RUNNER_TEMP/test-area"
           uname -m
@@ -85,13 +99,6 @@ jobs:
             xcrun --sdk macosx clang++ -std=c++20 "$mode" -I"$RUNNER_TEMP" devkit/test-area.cpp -framework Accelerate -o "$RUNNER_TEMP/bench-area"
             "$RUNNER_TEMP/bench-area" bench
           done
-          sed -n '/^namespace tv315 {/,/^static void offerFrame(/{ /^static void offerFrame(/!p; }; /^static void clear() {/,/^} \/\/ namespace tv315/p' src/TV315Timing.h > "$RUNNER_TEMP/session-timing.inc"
-          sed -n '/^static bool previewStale =/,/^}/p' src/trollvncserver.mm > "$RUNNER_TEMP/session-gate.inc"
-          sed -n '/^- (void)startCaptureWithFrameHandler:/,/^- (void)setStatsLogWindowSeconds:/{ /setStatsLogWindowSeconds:/!p; }' src/ScreenCapturer.mm > "$RUNNER_TEMP/session-link.inc"
-          sed -n '/^static void tv315DisplayRate(unsigned hz) {/,/^}/p' src/trollvncserver.mm > "$RUNNER_TEMP/session-apply.inc"
-          if grep -E 'gIsCaptureStarted|gFrameHandler|prepareScreenCapturer' src/trollvncserver.mm; then exit 1; fi
-          xcrun --sdk macosx clang++ -std=c++20 -fobjc-arc -Wall -Wextra -Werror -I"$RUNNER_TEMP" -fsanitize=address,undefined devkit/test-session.mm -framework Accelerate -framework Foundation -framework CoreVideo -o "$RUNNER_TEMP/test-session"
-          "$RUNNER_TEMP/test-session"
           python3 devkit/prepare-timing.py
           echo "7b53972121260e3e1542fc6f74454c129f47a5621d51888295cca1e14572c7a5  lib/libvnc315.a" | shasum -a 256 -c -
           if grep -E 'coolSince|updateThermal|NSProcessInfoThermalState(Serious|Critical)' src/TV315Demand.h src/TV315Timing.h src/trollvncserver.mm; then exit 1; fi
@@ -121,15 +128,18 @@ jobs:
           FINALPACKAGE=1 gmake clean package
       - name: Inspect package
         run: |
-          cp packages/*.tipa TrollVNC-3.15-block1.tipa
-          shasum -a 256 TrollVNC-3.15-block1.tipa
+          cp packages/*.tipa TrollVNC-3.15-trace1.tipa
+          shasum -a 256 TrollVNC-3.15-trace1.tipa
           unzip -q packages/*.tipa -d "$RUNNER_TEMP/inspect"
           cd "$RUNNER_TEMP/inspect/Payload/TrollVNC.app"
           test -d TrollVNCPrefs.bundle
           test -d webclients
           LC_ALL=C grep -aqF 'TV315:started:avc3' trollvncserver
+          LC_ALL=C grep -aqF '[trace1] [TV315:avc3]' trollvncserver
+          LC_ALL=C grep -aqF 'TV315:trc1' trollvncserver
+          LC_ALL=C grep -aqF 'TV315:done:' trollvncserver
+          LC_ALL=C grep -aqF 'TV315:f:' trollvncserver
           if LC_ALL=C grep -aqF 'TV315:tc1' trollvncserver; then exit 1; fi
-          LC_ALL=C grep -aqF '[block1] [TV315:live] [TV315:avc3]' trollvncserver
           otool -L trollvncserver | grep VideoToolbox
           LC_ALL=C grep -aqF 'TV315:stopped:' trollvncserver
           for bin in TrollVNC trollvncmanager trollvncserver; do
@@ -142,7 +152,7 @@ jobs:
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: TrollVNC-3.15-block1
-          path: TrollVNC-3.15-block1.tipa
+          name: TrollVNC-3.15-trace1
+          path: TrollVNC-3.15-trace1.tipa
           if-no-files-found: error
           retention-days: 3
