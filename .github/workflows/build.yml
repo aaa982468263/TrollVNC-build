@@ -98,6 +98,8 @@ jobs:
             cat <<'CPP'
           #undef getsockopt
           int main() {
+              static_assert(tracePage == 16 && traceCapacity == 676 * tracePage,
+                            "queue coverage must match trace pages");
               std::unique_lock<std::mutex> lock(guard);
               queueRows.reset(new QueueRow[traceCapacity]);
               auto &row = queueRows[traceCapacity - 1];
