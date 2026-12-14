@@ -27,7 +27,7 @@ diff --git a/src/ScreenCapturer.mm b/src/ScreenCapturer.mm
      TV315FrameHandler mFrameHandler;
      // Stats configuration (effective in DEBUG only)
      NSTimeInterval mStatsWindowSeconds; // average FPS logging window
-@@ -240,9 +241,37 @@
+@@ -240,9 +241,39 @@
  - (void)startCaptureWithFrameHandler:(TV315FrameHandler)frameHandler
                              minimum:(NSInteger)minimum
                            preferred:(NSInteger)preferred
@@ -46,9 +46,11 @@ diff --git a/src/ScreenCapturer.mm b/src/ScreenCapturer.mm
 +        const int64_t period = ((1000000u + rate - 1) / rate) * NSEC_PER_USEC;
 +        auto arm = ^(dispatch_source_t timer) {
 +            dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, period),
-+                                      DISPATCH_TIME_FOREVER, NSEC_PER_MSEC);
++                                      DISPATCH_TIME_FOREVER, 2 * NSEC_PER_MSEC);
 +        };
-+        mFrameTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
++        // Only one clock per active session. Leave 2 ms of scheduling slack.
++        mFrameTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT,
++                                              dispatch_get_main_queue());
 +        if (mFrameTimer) {
 +            __weak dispatch_source_t current = mFrameTimer;
 +            dispatch_source_set_event_handler(mFrameTimer, ^{
@@ -66,7 +68,7 @@ diff --git a/src/ScreenCapturer.mm b/src/ScreenCapturer.mm
      if (!mDisplayLink) {
          mDisplayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onDisplayLink:)];
          [mDisplayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
-@@ -265,6 +294,8 @@
+@@ -265,6 +296,8 @@
      NSAssert([NSThread isMainThread], @"Capture must run on the main thread");
      [mDisplayLink invalidate];
      mDisplayLink = nil;
@@ -103,7 +105,7 @@ diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
 
      // Desktop name
 -    gScreen->desktopName = strdup([[gDesktopName stringByAppendingString:@" [live1] [TV315:live] [TV315:avc3]"] UTF8String]);
-+    gScreen->desktopName = strdup([[gDesktopName stringByAppendingString:@" [pace3] [TV315:live] [TV315:avc3]"] UTF8String]);
++    gScreen->desktopName = strdup([[gDesktopName stringByAppendingString:@" [pace4] [TV315:live] [TV315:avc3]"] UTF8String]);
 
      // Server ports
      gScreen->port = gPort;
@@ -162,7 +164,7 @@ diff --git a/devkit/test-session.mm b/devkit/test-session.mm
  #define CADisplayLink TestLink
  #define CAFrameRateRange TestRange
  #include "session-link.inc"
-@@ -236,6 +256,100 @@
+@@ -236,6 +256,121 @@
      std::puts("live: 20 probes x 120 ticks skipped; 7200 frames, sender polls 28801 to 7200; restart, stop, diagnostic checks passed");
  }
 
@@ -213,6 +215,27 @@ diff --git a/devkit/test-session.mm b/devkit/test-session.mm
 +    population(1);
 +    drain();
 +    assert(links == 1);
++    // Run a separate, ordinary timer on the same host first, without a second
++    // clock waking it up. Do not use it to adjust the pass threshold.
++    auto reference = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
++    auto schedule = ^(dispatch_source_t source) {
++        dispatch_source_set_timer(source, dispatch_time(DISPATCH_TIME_NOW, 83334 * NSEC_PER_USEC),
++                                  DISPATCH_TIME_FOREVER, 2 * NSEC_PER_MSEC);
++    };
++    __block unsigned ordinary = 0;
++    __weak dispatch_source_t current = reference;
++    dispatch_source_set_event_handler(reference, ^{
++        dispatch_source_t timer = current;
++        if (timer) schedule(timer);
++        if (++ordinary == 8) [NSThread sleepForTimeInterval:0.120];
++    });
++    schedule(reference);
++    dispatch_resume(reference);
++    const auto first = now();
++    run(3.25);
++    dispatch_source_cancel(reference);
++    std::printf("pace: reference ticks %u, elapsed %llu us\n", ordinary,
++                (unsigned long long)(now() - first));
 +    setRate(12);
 +    drain();
 +    assert(!links && [screen rate] == 12);
@@ -263,7 +286,7 @@ diff --git a/devkit/test-session.mm b/devkit/test-session.mm
  int main() {
      @autoreleasepool {
          using namespace tv315;
-@@ -244,6 +358,8 @@
+@@ -244,6 +379,8 @@
              for (int i = 0; i < count; ++i) @autoreleasepool { tested += trial(i, n); }
          assert(tested == 9799);
          checkLive();
