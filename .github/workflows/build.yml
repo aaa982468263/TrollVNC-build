@@ -1,4 +1,4 @@
-name: Build TrollVNC 3.15 paced single-viewer preview
+name: Build TrollVNC 3.15 integer area filter
 on:
   push:
     branches: [codex/timing-315]
@@ -64,18 +64,24 @@ jobs:
           git apply timing-input/TrollVNC-3.15-quad.patch
           xcrun --sdk macosx clang++ -std=c++20 -Wall -Wextra -Werror -I"$RUNNER_TEMP" -fsanitize=address,undefined devkit/test-area.cpp -framework Accelerate -o "$RUNNER_TEMP/test-area"
           "$RUNNER_TEMP/test-area"
-          uname -m
-          for mode in -Os -O3; do
-            echo "area optimization $mode"
-            xcrun --sdk macosx clang++ -std=c++20 "$mode" -I"$RUNNER_TEMP" devkit/test-area.cpp -framework Accelerate -o "$RUNNER_TEMP/bench-area"
-            "$RUNNER_TEMP/bench-area" bench
-          done
           echo "2b20df7d6358d2be4b252d3e779348d2e9e304b1fca09e8e57cca96db30221ae  timing-input/TrollVNC-3.15-session.patch" | shasum -a 256 -c -
           git apply --check timing-input/TrollVNC-3.15-session.patch
           git apply timing-input/TrollVNC-3.15-session.patch
           echo "2e42982a9b36677aed5567fd72db511a3197fac27c69ebd7218dada14b3aed65  timing-input/TrollVNC-3.15-pace.patch" | shasum -a 256 -c -
           git apply --check timing-input/TrollVNC-3.15-pace.patch
           git apply timing-input/TrollVNC-3.15-pace.patch
+          sed 's/namespace tv315/namespace ref315/g' src/TV315Demand.h > "$RUNNER_TEMP/area-reference.h"
+          echo "09720c9b2a2de3b3bcfd1de0be587f7391a596eca01099ba3831954b276a886a  timing-input/TrollVNC-3.15-area.patch" | shasum -a 256 -c -
+          git apply --check timing-input/TrollVNC-3.15-area.patch
+          git apply timing-input/TrollVNC-3.15-area.patch
+          xcrun --sdk macosx clang++ -std=c++20 -Wall -Wextra -Werror -I"$RUNNER_TEMP" -fsanitize=address,undefined devkit/test-area.cpp -framework Accelerate -o "$RUNNER_TEMP/test-area"
+          "$RUNNER_TEMP/test-area"
+          uname -m
+          for mode in -Os -O3; do
+            echo "area optimization $mode"
+            xcrun --sdk macosx clang++ -std=c++20 "$mode" -I"$RUNNER_TEMP" devkit/test-area.cpp -framework Accelerate -o "$RUNNER_TEMP/bench-area"
+            "$RUNNER_TEMP/bench-area" bench
+          done
           sed -n '/^namespace tv315 {/,/^static void offerFrame(/{ /^static void offerFrame(/!p; }; /^static void clear() {/,/^} \/\/ namespace tv315/p' src/TV315Timing.h > "$RUNNER_TEMP/session-timing.inc"
           sed -n '/^static bool previewStale =/,/^}/p' src/trollvncserver.mm > "$RUNNER_TEMP/session-gate.inc"
           sed -n '/^- (void)startCaptureWithFrameHandler:/,/^- (void)setStatsLogWindowSeconds:/{ /setStatsLogWindowSeconds:/!p; }' src/ScreenCapturer.mm > "$RUNNER_TEMP/session-link.inc"
@@ -112,15 +118,15 @@ jobs:
           FINALPACKAGE=1 gmake clean package
       - name: Inspect package
         run: |
-          cp packages/*.tipa TrollVNC-3.15-pace4.tipa
-          shasum -a 256 TrollVNC-3.15-pace4.tipa
+          cp packages/*.tipa TrollVNC-3.15-area1.tipa
+          shasum -a 256 TrollVNC-3.15-area1.tipa
           unzip -q packages/*.tipa -d "$RUNNER_TEMP/inspect"
           cd "$RUNNER_TEMP/inspect/Payload/TrollVNC.app"
           test -d TrollVNCPrefs.bundle
           test -d webclients
           LC_ALL=C grep -aqF 'TV315:started:avc3' trollvncserver
           if LC_ALL=C grep -aqF 'TV315:tc1' trollvncserver; then exit 1; fi
-          LC_ALL=C grep -aqF '[pace4] [TV315:live] [TV315:avc3]' trollvncserver
+          LC_ALL=C grep -aqF '[area1] [TV315:live] [TV315:avc3]' trollvncserver
           otool -L trollvncserver | grep VideoToolbox
           LC_ALL=C grep -aqF 'TV315:stopped:' trollvncserver
           for bin in TrollVNC trollvncmanager trollvncserver; do
@@ -133,7 +139,7 @@ jobs:
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: TrollVNC-3.15-pace4
-          path: TrollVNC-3.15-pace4.tipa
+          name: TrollVNC-3.15-area1
+          path: TrollVNC-3.15-area1.tipa
           if-no-files-found: error
           retention-days: 3

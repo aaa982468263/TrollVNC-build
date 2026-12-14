@@ -1,0 +1,63 @@
+diff --git a/devkit/test-area.cpp b/devkit/test-area.cpp
+--- a/devkit/test-area.cpp
++++ b/devkit/test-area.cpp
+@@ -53,6 +53,11 @@
+         compare(31, 32, 8, 7, false);
+         compare(64, 59, 1, 1, false);
+         compare(63, 61, 60, 11, false);
++        compare(8192, 4, 1, 1, false);
++        compare(8192, 4, 8192, 1, false);
++        compare(8192, 4, 2048, 1, false);
++        compare(8191, 8, 2048, 2, false);
++        compare(4096, 4095, 2, 2, false);
+     }
+     compare(1248, 2224, 312, 556, bench);
+     compare(1252, 2224, 313, 556, bench);
+@@ -62,5 +67,8 @@
+     compare(1242, 2206, 311, 552, bench);
+     compare(1245, 2217, 311, 554, bench);
+     compare(2216, 1246, 554, 311, bench);
++    compare(1238, 2200, 309, 550, bench);
++    compare(1234, 2192, 308, 548, bench);
++    compare(1269, 2256, 317, 564, bench);
+     std::puts("area all BGRA bytes and padding identical");
+ }
+diff --git a/src/TV315Demand.h b/src/TV315Demand.h
+--- a/src/TV315Demand.h
++++ b/src/TV315Demand.h
+@@ -163,6 +163,10 @@
+     const uint32_t w = src.width, h = src.height, dw = dst.width, dh = dst.height;
+     const bool fourRows = h == 4 * dh;
+     const uint32_t area = w * (fourRows ? 4 : h);
++    // For n < 2^32, the high half of n * factor is exact or one low.
++    // The input bound above keeps (quotient + 1) * area within uint32_t.
++    const uint32_t factor = UINT32_MAX / area;
++    using Wide = uint64_t __attribute__((ext_vector_type(4)));
+     for (uint32_t y = 0; y < dh; ++y) {
+         const auto top = y * h, end = top + h;
+         const auto first = top / dh, last = (end - 1) / dh;
+@@ -207,7 +211,11 @@
+                     left -= dw;
+                 } else {
+                     sum += column * left;
+-                    const auto px = __builtin_convertvector((sum + area / 2) / area, Pixel);
++                    const auto n = sum + area / 2;
++                    const auto product = __builtin_convertvector(n, Wide) * factor;
++                    const auto low = __builtin_convertvector(product >> 32, Sum);
++                    const auto next = low + 1;
++                    const auto px = __builtin_convertvector(next * area <= n ? next : low, Pixel);
+                     std::memcpy(out, &px, 4);
+                     out += 4;
+                     sum = column * (dw - left);
+diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
+--- a/src/trollvncserver.mm
++++ b/src/trollvncserver.mm
+@@ -4534,7 +4534,7 @@
+     gScreen->frameBuffer = (char *)gFrontBuffer;
+
+     // Desktop name
+-    gScreen->desktopName = strdup([[gDesktopName stringByAppendingString:@" [pace4] [TV315:live] [TV315:avc3]"] UTF8String]);
++    gScreen->desktopName = strdup([[gDesktopName stringByAppendingString:@" [area1] [TV315:live] [TV315:avc3]"] UTF8String]);
+
+     // Server ports
+     gScreen->port = gPort;
