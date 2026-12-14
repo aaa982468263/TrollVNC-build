@@ -1,4 +1,4 @@
-name: Build TrollVNC 3.15 integer area filter
+name: Build TrollVNC 3.15 grouped area filter
 on:
   push:
     branches: [codex/timing-315]
@@ -74,6 +74,9 @@ jobs:
           echo "09720c9b2a2de3b3bcfd1de0be587f7391a596eca01099ba3831954b276a886a  timing-input/TrollVNC-3.15-area.patch" | shasum -a 256 -c -
           git apply --check timing-input/TrollVNC-3.15-area.patch
           git apply timing-input/TrollVNC-3.15-area.patch
+          echo "1c916a9b0e318831e291b1eb05b3c7962313c6515320962edf2d9f6ec65b53eb  timing-input/TrollVNC-3.15-block.patch" | shasum -a 256 -c -
+          git apply --check timing-input/TrollVNC-3.15-block.patch
+          git apply timing-input/TrollVNC-3.15-block.patch
           xcrun --sdk macosx clang++ -std=c++20 -Wall -Wextra -Werror -I"$RUNNER_TEMP" -fsanitize=address,undefined devkit/test-area.cpp -framework Accelerate -o "$RUNNER_TEMP/test-area"
           "$RUNNER_TEMP/test-area"
           uname -m
@@ -118,15 +121,15 @@ jobs:
           FINALPACKAGE=1 gmake clean package
       - name: Inspect package
         run: |
-          cp packages/*.tipa TrollVNC-3.15-area1.tipa
-          shasum -a 256 TrollVNC-3.15-area1.tipa
+          cp packages/*.tipa TrollVNC-3.15-block1.tipa
+          shasum -a 256 TrollVNC-3.15-block1.tipa
           unzip -q packages/*.tipa -d "$RUNNER_TEMP/inspect"
           cd "$RUNNER_TEMP/inspect/Payload/TrollVNC.app"
           test -d TrollVNCPrefs.bundle
           test -d webclients
           LC_ALL=C grep -aqF 'TV315:started:avc3' trollvncserver
           if LC_ALL=C grep -aqF 'TV315:tc1' trollvncserver; then exit 1; fi
-          LC_ALL=C grep -aqF '[area1] [TV315:live] [TV315:avc3]' trollvncserver
+          LC_ALL=C grep -aqF '[block1] [TV315:live] [TV315:avc3]' trollvncserver
           otool -L trollvncserver | grep VideoToolbox
           LC_ALL=C grep -aqF 'TV315:stopped:' trollvncserver
           for bin in TrollVNC trollvncmanager trollvncserver; do
@@ -139,7 +142,7 @@ jobs:
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: TrollVNC-3.15-area1
-          path: TrollVNC-3.15-area1.tipa
+          name: TrollVNC-3.15-block1
+          path: TrollVNC-3.15-block1.tipa
           if-no-files-found: error
           retention-days: 3

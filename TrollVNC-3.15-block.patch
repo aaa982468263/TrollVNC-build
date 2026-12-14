@@ -1,0 +1,128 @@
+diff --git a/devkit/test-area.cpp b/devkit/test-area.cpp
+--- a/devkit/test-area.cpp
++++ b/devkit/test-area.cpp
+@@ -48,12 +48,21 @@
+         for (unsigned width = 10; width <= 39; ++width)
+             for (unsigned dw = 1; dw <= width; ++dw)
+                 compare(width, 28, dw, 7, false);
++        // Exercise each first/last weight, 1..6 rows and the scalar tail.
++        for (unsigned w = 4; w <= 33; ++w)
++            for (unsigned h = 4; h <= 33; ++h)
++                for (unsigned dw : {1u, (w + 2) / 4, w / 3 + 1})
++                    for (unsigned dh : {1u, (h + 2) / 4, h / 3 + 1, h})
++                        compare(w, h, dw, dh, false);
+         compare(8192, 11, 2047, 3, false);
+         compare(8191, 19, 2048, 4, false);
+         compare(31, 32, 8, 7, false);
+         compare(64, 59, 1, 1, false);
+         compare(63, 61, 60, 11, false);
+         compare(8192, 4, 1, 1, false);
++        compare(8191, 4, 2047, 1, false);
++        compare(4097, 6, 1024, 1, false);
++        compare(8192, 2047, 2047, 401, false);
+         compare(8192, 4, 8192, 1, false);
+         compare(8192, 4, 2048, 1, false);
+         compare(8191, 8, 2048, 2, false);
+@@ -70,5 +79,8 @@
+     compare(1238, 2200, 309, 550, bench);
+     compare(1234, 2192, 308, 548, bench);
+     compare(1269, 2256, 317, 564, bench);
++    compare(1244, 2216, 311, 554, bench);
++    compare(1246, 2218, 311, 554, bench);
++    compare(1246, 2217, 311, 554, bench);
+     std::puts("area all BGRA bytes and padding identical");
+ }
+diff --git a/src/TV315Demand.h b/src/TV315Demand.h
+--- a/src/TV315Demand.h
++++ b/src/TV315Demand.h
+@@ -163,9 +163,9 @@
+     const uint32_t w = src.width, h = src.height, dw = dst.width, dh = dst.height;
+     const bool fourRows = h == 4 * dh;
+     const uint32_t area = w * (fourRows ? 4 : h);
+-    // For n < 2^32, the high half of n * factor is exact or one low.
+-    // The input bound above keeps (quotient + 1) * area within uint32_t.
+-    const uint32_t factor = UINT32_MAX / area;
++    // The estimate is exact or one low. For four equal rows, area <= 32768,
++    // so n fits in 24 bits and the product fits in 32. Use the same correction.
++    const uint32_t factor = (fourRows ? 0xffffffu : UINT32_MAX) / area;
+     using Wide = uint64_t __attribute__((ext_vector_type(4)));
+     for (uint32_t y = 0; y < dh; ++y) {
+         const auto top = y * h, end = top + h;
+@@ -182,20 +182,43 @@
+                     std::memcpy(&px, in + j * src.rowBytes + 4 * x, 4);
+                     return __builtin_convertvector(px, Sum);
+                 };
+-                Sum column;
+-                if (four && left > 3 * dw) {
+-                    // Exact 4-row average. The vertical weights cancel. Keep 16-bit
+-                    // sums until three complete columns are combined (at most 3060).
++                Sum column{};
++                if (left > 3 * dw && steps <= 5) {
++                    // Three whole columns and one edge. Sum the unweighted
++                    // rows before multiplying by the vertical coverage.
+                     using Bytes = uint8_t __attribute__((ext_vector_type(16)));
+                     using Block = uint16_t __attribute__((ext_vector_type(16)));
+-                    Block v{};
+-                    for (unsigned j = 0; j < 4; ++j) {
+-                        Bytes row;
+-                        std::memcpy(&row, in + j * src.rowBytes + 4 * x, sizeof(row));
+-                        v += __builtin_convertvector(row, Block);
++                    auto row = [&](uint32_t j) __attribute__((always_inline)) {
++                        Bytes v;
++                        std::memcpy(&v, in + j * src.rowBytes + 4 * x, sizeof(v));
++                        return __builtin_convertvector(v, Block);
++                    };
++                    Block mid{};
++                    for (uint32_t j = 1; j < steps; ++j) mid += row(j);
++                    Sum whole{};
++                    auto add = [&](Block v, uint32_t weight) __attribute__((always_inline)) {
++                        whole += __builtin_convertvector(v.s0123 + v.s4567 + v.s89ab, Sum) * weight;
++                        column += __builtin_convertvector(v.scdef, Sum) * weight;
++                    };
++                    if (four) {
++                        const auto v = row(0) + mid + row(3);
++                        if (w == 4 * dw) {
++                            const auto total = v.s0123 + v.s4567 + v.s89ab + v.scdef;
++                            const auto px = __builtin_convertvector((total + 8) >> 4, Pixel);
++                            std::memcpy(out, &px, 4);
++                            out += 4;
++                            x += 3;
++                            continue;
++                        }
++                        add(v, 1);
++                    } else {
++                        add(row(0), a);
++                        if (steps) {
++                            add(mid, dh);
++                            add(row(steps), b);
++                        }
+                     }
+-                    sum += __builtin_convertvector(v.s0123 + v.s4567 + v.s89ab, Sum) * dw;
+-                    column = __builtin_convertvector(v.scdef, Sum);
++                    sum += whole * dw;
+                     x += 3;
+                     left -= 3 * dw;
+                 } else if (four) {
+@@ -212,8 +235,8 @@
+                 } else {
+                     sum += column * left;
+                     const auto n = sum + area / 2;
+-                    const auto product = __builtin_convertvector(n, Wide) * factor;
+-                    const auto low = __builtin_convertvector(product >> 32, Sum);
++                    const auto low = four ? (n * factor) >> 24 :
++                        __builtin_convertvector((__builtin_convertvector(n, Wide) * factor) >> 32, Sum);
+                     const auto next = low + 1;
+                     const auto px = __builtin_convertvector(next * area <= n ? next : low, Pixel);
+                     std::memcpy(out, &px, 4);
+diff --git a/src/trollvncserver.mm b/src/trollvncserver.mm
+--- a/src/trollvncserver.mm
++++ b/src/trollvncserver.mm
+@@ -4534,7 +4534,7 @@
+     gScreen->frameBuffer = (char *)gFrontBuffer;
+
+     // Desktop name
+-    gScreen->desktopName = strdup([[gDesktopName stringByAppendingString:@" [area1] [TV315:live] [TV315:avc3]"] UTF8String]);
++    gScreen->desktopName = strdup([[gDesktopName stringByAppendingString:@" [block1] [TV315:live] [TV315:avc3]"] UTF8String]);
+
+     // Server ports
+     gScreen->port = gPort;
